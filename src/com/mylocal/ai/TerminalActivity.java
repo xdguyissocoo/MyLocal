@@ -1,6 +1,7 @@
 package com.mylocal.ai;
 
 import com.mylocal.ui.Ui;
+import com.mylocal.mcp.*;
 import android.app.Activity;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -79,7 +80,7 @@ public class TerminalActivity extends Activity {
         LinearLayout quick = new LinearLayout(this);
         quick.setOrientation(LinearLayout.HORIZONTAL);
         quick.setPadding(dp(6), dp(4), dp(6), dp(4));
-        String[] cmds = {"ls", "ls /sdcard", "pwd", "whoami", "uname -a", "df -h", "help", "clear"};
+        String[] cmds = {"mcp", "mcp tools", "mcp list", "ls", "ls /sdcard", "pwd", "whoami", "uname -a", "df -h", "help", "clear"};
         for (final String c : cmds) {
             TextView qb = Ui.button(this, c, Color.parseColor("#1B2824"), Color.parseColor("#3DDC97"));
             qb.setTypeface(Typeface.MONOSPACE);
@@ -129,7 +130,7 @@ public class TerminalActivity extends Activity {
         root.addView(inputRow);
 
         setContentView(root);
-        append("MyLocal Device Terminal\nCommands run in Android's built-in shell (sandboxed to app permissions).\nTip: type 'ai <message>' to talk to " + engine.getModelName() + " right in the terminal.\n\n");
+        append("MyLocal Device Terminal\nCommands run in Android's built-in shell (sandboxed to app permissions).\nTip: type 'ai <message>' to talk to " + engine.getModelName() + ", or 'mcp' to manage MCP server connections.\n\n");
         startShell();
     }
 
@@ -148,6 +149,13 @@ public class TerminalActivity extends Activity {
         if (cmd.equals("help")) {
             append("Device shell commands work directly: ls, cd, cat, echo, mkdir, touch, cp, mv, rm, ps, etc.\n");
             append("Special terminal commands:\n  clear       - clear screen\n  ai <text>   - ask " + engine.getModelName() + " a question\n");
+            append("  mcp         - MCP server status & help\n");
+            append("  mcp add <url> [name] - connect an MCP server by URL\n");
+            append("  mcp tools   - list tools · mcp call <tool> <args> - run a tool\n");
+            return;
+        }
+        if (cmd.equals("mcp") || cmd.startsWith("mcp ")) {
+            runMcpCommand(cmd.substring(3).trim());
             return;
         }
         if (cmd.startsWith("ai ")) {
@@ -164,6 +172,104 @@ public class TerminalActivity extends Activity {
                 writer.flush();
             } catch (Exception e) { append("\n[Shell write error: " + e.getMessage() + "]\n"); }
         }}).start();
+    }
+
+
+    private void runMcpCommand(final String sub) {
+        new Thread(new Runnable() { public void run() {
+            try {
+                final McpManager m = McpManager.get(TerminalActivity.this);
+                String s = sub == null ? "" : sub.trim();
+                String sl = s.toLowerCase(java.util.Locale.US);
+                String out;
+                if (s.isEmpty() || sl.equals("help") || sl.equals("status")) {
+                    out = m.statusSummaryText() + "\n\nTerminal MCP commands:\n"
+                        + "  mcp list                 - list servers\n"
+                        + "  mcp add <url> [name]     - add & connect server by URL\n"
+                        + "  mcp connect [name]       - connect server(s)\n"
+                        + "  mcp disconnect [name]    - disconnect server(s)\n"
+                        + "  mcp remove <name>        - delete saved server\n"
+                        + "  mcp tools                - list tools\n"
+                        + "  mcp resources            - list resources\n"
+                        + "  mcp read <uri>           - read a resource\n"
+                        + "  mcp call <tool> [args]   - call tool (args: key=val or JSON)\n";
+                } else if (sl.equals("list") || sl.equals("servers")) {
+                    out = m.statusSummaryText();
+                } else if (sl.startsWith("add ")) {
+                    String arg = s.substring(4).trim();
+                    String url = arg.split("\\s+")[0];
+                    String name = arg.substring(url.length()).trim();
+                    url = McpManager.normalizeUrl(url);
+                    if (!McpManager.isValidHttpUrl(url)) {
+                        out = "Invalid URL: " + url;
+                    } else {
+                        append("Connecting to " + url + " …\n");
+                        McpServerConfig cfg = new McpServerConfig();
+                        cfg.url = url;
+                        cfg.name = name.isEmpty() ? url.replaceFirst("^https?://", "").split("/")[0] : name;
+                        cfg.transport = "auto";
+                        m.saveServer(cfg);
+                        McpManager.ServerState st = m.connectNamedStateForId(cfg.id);
+                        out = st.connected ? "✓ Connected to " + st.serverName + "\n" + st.statusMessage + "\nTools: " + toolNamesPreview(st)
+                                : "✕ Failed: " + st.statusMessage;
+                    }
+                } else if (sl.equals("connect") || sl.startsWith("connect ")) {
+                    String target = s.length() > 7 ? s.substring(7).trim() : "";
+                    append("Connecting…\n");
+                    out = m.connectNamedSync(target);
+                } else if (sl.equals("disconnect") || sl.startsWith("disconnect ")) {
+                    String target = s.length() > 10 ? s.substring(10).trim() : "";
+                    out = m.disconnectNamed(target);
+                } else if (sl.startsWith("remove ") || sl.startsWith("delete ")) {
+                    String target = s.substring(s.indexOf(' ') + 1).trim().toLowerCase(java.util.Locale.US);
+                    int n = 0;
+                    for (McpServerConfig c : m.listServers()) {
+                        if (c.name.toLowerCase(java.util.Locale.US).contains(target) || c.id.equalsIgnoreCase(target) || c.url.toLowerCase(java.util.Locale.US).contains(target)) {
+                            m.deleteServer(c.id); n++;
+                        }
+                    }
+                    out = n > 0 ? "Removed " + n + " server(s)." : "No saved server matched '" + target + "'.";
+                } else if (sl.equals("tools") || sl.startsWith("tools ")) {
+                    if (m.getAllConnectedTools().isEmpty()) m.connectAllEnabledSync(false, true);
+                    out = m.toolsListText();
+                } else if (sl.equals("resources")) {
+                    if (m.getAllConnectedResources().isEmpty()) m.connectAllEnabledSync(false, true);
+                    out = m.resourcesListText();
+                } else if (sl.startsWith("read ")) {
+                    String uri = s.substring(5).trim();
+                    out = m.readResourceByUriSync(uri);
+                } else if (sl.startsWith("call ") || sl.equals("call")) {
+                    String rest = s.length() > 4 ? s.substring(4).trim() : "";
+                    if (rest.isEmpty()) out = "Usage: mcp call <tool> [key=value args or JSON]";
+                    else {
+                        String toolRef = rest.split("\\s+")[0];
+                        String args = rest.substring(toolRef.length()).trim();
+                        McpModels.ToolResult r = m.callToolSync(toolRef, args, rest, true);
+                        out = (r.isError ? "[error] " : "") + r.displayText();
+                    }
+                } else {
+                    // Treat "mcp <tool> [args]" as shorthand for calling a tool
+                    String toolRef = s.split("\\s+")[0];
+                    String args = s.substring(toolRef.length()).trim();
+                    McpModels.ToolResult r = m.callToolSync(toolRef, args, s, true);
+                    out = (r.isError ? "[error] " : "") + r.displayText();
+                }
+                append(out + "\n\n");
+            } catch (Exception e) {
+                append("[MCP error: " + e.getMessage() + "]\n");
+            }
+        }}, "term-mcp").start();
+    }
+
+    private static String toolNamesPreview(McpManager.ServerState st) {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (McpModels.ToolInfo ti : st.tools) {
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(ti.name);
+            if (++n >= 10) { sb.append(", …"); break; }
+        }
+        return sb.length() == 0 ? "(none)" : sb.toString();
     }
 
     private void startShellIfNeeded() { if (!running) startShell(); }

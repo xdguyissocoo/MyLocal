@@ -1,6 +1,8 @@
 package com.mylocal.ai;
 
 import com.mylocal.ui.Ui;
+import com.mylocal.mcp.*;
+import org.json.JSONObject;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
@@ -28,6 +30,7 @@ import java.util.*;
 
 public class MainActivity extends Activity {
     private Store store;
+    private McpManager mcpManager;
     private LocalModelEngine engine;
     private Store.Chat chat;
 
@@ -63,7 +66,9 @@ public class MainActivity extends Activity {
 
         store = new Store(this);
         loadOrCreateState();
+        mcpManager = McpManager.get(this);
         buildUi();
+        mcpManager.prewarmAsync();
         refreshAll();
         handleIncomingAttach(getIntent());
     }
@@ -84,6 +89,13 @@ public class MainActivity extends Activity {
             pendingAttachmentType = (at == null || at.isEmpty()) ? "file" : at;
             renderAttachPreview();
             intent.removeExtra("attachPath");
+            intent.removeExtra("attachType");
+        }
+        String prefill = intent.getStringExtra("prefillText");
+        if (prefill != null && !prefill.isEmpty() && input != null) {
+            input.setText(prefill);
+            input.setSelection(input.getText().length());
+            intent.removeExtra("prefillText");
         }
     }
 
@@ -153,6 +165,14 @@ public class MainActivity extends Activity {
             startActivity(new Intent(MainActivity.this, TerminalActivity.class));
         }});
         row1.addView(termBtn);
+
+        TextView mcpBtn = smallBtn("MCP");
+        mcpBtn.setTextColor(GREEN);
+        mcpBtn.setTypeface(null, 1);
+        mcpBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            openMcpActivity(null);
+        }});
+        row1.addView(mcpBtn);
         top.addView(row1);
 
         LinearLayout row2 = new LinearLayout(this);
@@ -284,8 +304,14 @@ public class MainActivity extends Activity {
 
     private void refreshAll() {
         modelButton.setText(engine.getModelName() + " ▾");
+        String mcpInfo = "";
+        if (mcpManager != null) {
+            int srvCount = mcpManager.listServers().size();
+            int toolCount = mcpManager.getAllConnectedTools().size();
+            if (srvCount > 0) mcpInfo = " · MCP: " + (toolCount > 0 ? toolCount + " tools" : srvCount + " srv");
+        }
         subtitle.setText("Local · Samples: " + engine.getTrainedSamples() + " · Knowledge: " + engine.getKnowledgeCount()
-                + " · Vocab: " + engine.getVocabSize() + " · Restrictions: " + engine.getRestrictionCount());
+                + " · Vocab: " + engine.getVocabSize() + " · Restrictions: " + engine.getRestrictionCount() + mcpInfo);
         input.setHint("Message " + engine.getModelName() + "…");
         renderRestrictionsBar();
         renderMessages();
@@ -321,7 +347,7 @@ public class MainActivity extends Activity {
         messageContainer.removeAllViews();
         if (chat.messages.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("This is " + engine.getModelName() + ", your own local model.\nI remember everything you teach me.\n\n• Teach: /train question => answer\n• Add fact: /remember fact\n• Select what to forget: /forget\n• Forget matching text: /forget <words>\n• Or tap Train for the full trainer.");
+            empty.setText("This is " + engine.getModelName() + ", your own local model.\nI remember everything you teach me.\n\n• Teach: /train question => answer\n• Add fact: /remember fact\n• Select what to forget: /forget\n• Forget matching text: /forget <words>\n• Or tap Train for the full trainer.\n• Connect MCP tools: /mcp add <url> or tap MCP.");
             empty.setTextColor(Color.parseColor("#8AA39B"));
             empty.setTextSize(14);
             empty.setGravity(Gravity.CENTER);
@@ -481,24 +507,396 @@ public class MainActivity extends Activity {
         if (text.isEmpty() && pendingAttachmentPath == null) return;
         input.setText("");
 
-        // Handle training / restriction slash commands
+        final String ap = pendingAttachmentPath;
+        final String at = pendingAttachmentType;
+
+        // Handle MCP & tool slash commands (some are asynchronous)
         if (text.startsWith("/")) {
+            if (tryHandleMcpCommand(text, ap, at)) return;
             String reply = handleCommand(text);
-            appendMsg("user", text, pendingAttachmentPath, pendingAttachmentType);
+            appendMsg("user", text, ap, at);
             clearPending();
             appendMsg("ai", reply, null, null);
             return;
         }
 
-        appendMsg("user", text.isEmpty() ? "(sent an attachment)" : text, pendingAttachmentPath, pendingAttachmentType);
+        appendMsg("user", text.isEmpty() ? "(sent an attachment)" : text, ap, at);
         clearPending();
 
-        String promptForModel = text;
-        if (text.isEmpty() && pendingAttachmentType != null) promptForModel = "attachment";
-        String reply = engine.generate(text.isEmpty() ? "attachment" : text);
+        // Explicit @tool invocation
+        if (!text.isEmpty() && text.startsWith("@") && tryHandleAtTool(text)) {
+            return;
+        }
 
-        // If attachment attached, learn its context softly? Only learn if user trains.
+        // Automatic MCP tool matching (uses in-memory cached tools: zero delay for non-matching chat)
+        if (!text.isEmpty() && mcp() != null && mcp().isAutoToolsEnabled()) {
+            List<McpModels.ToolInfo> cachedTools = mcp().getAllConnectedTools();
+            if (cachedTools.isEmpty() && !mcp().listServers().isEmpty()) {
+                mcp().prewarmAsync(); // warm up quietly in background for upcoming messages
+            }
+            if (!cachedTools.isEmpty()) {
+                McpArgBuilder.ToolMatch match = McpArgBuilder.findBestToolMatch(text, cachedTools);
+                if (match != null) {
+                    executeToolMatchAsync(match.tool, "", text, true);
+                    return;
+                }
+            }
+        }
+
+        String reply = engine.generate(text.isEmpty() ? "attachment" : text);
         appendMsg("ai", reply, null, null);
+    }
+
+    // ================= MCP INTEGRATION =================
+
+    private McpManager mcp() {
+        if (mcpManager == null) mcpManager = McpManager.get(this);
+        return mcpManager;
+    }
+
+    private void openMcpActivity(String addUrl) {
+        Intent i = new Intent(this, McpActivity.class);
+        i.putExtra("modelId", engine.getModelId());
+        if (addUrl != null && !addUrl.isEmpty()) i.putExtra("add_url", addUrl);
+        startActivity(i);
+    }
+
+    private boolean tryHandleMcpCommand(final String text, final String ap, final String at) {
+        String lower = text.toLowerCase(Locale.US).trim();
+        boolean isMcp = lower.equals("/mcp") || lower.startsWith("/mcp ") || lower.startsWith("/mcp\n");
+        boolean isTool = lower.equals("/tool") || lower.startsWith("/tool ") || lower.startsWith("/tool\n");
+        if (!isMcp && !isTool) return false;
+
+        appendMsg("user", text, ap, at);
+        clearPending();
+        mcp().prewarmAsync();
+
+        if (isTool) {
+            String rest = text.length() > 5 ? text.substring(5).trim() : "";
+            if (rest.isEmpty()) {
+                appendMsg("ai", "Usage: /tool <toolname> [key=value args or JSON]\nExample: /tool get_weather city=Paris\nUse /mcp tools to see available tools.", null, null);
+                return true;
+            }
+            String toolRef = rest.split("\\s+")[0];
+            String argsText = rest.substring(toolRef.length()).trim();
+            runNamedToolAsync(toolRef, argsText, null);
+            return true;
+        }
+
+        final String body = text.length() > 4 ? text.substring(4).trim() : "";
+        final String bLower = body.toLowerCase(Locale.US);
+
+        if (body.isEmpty() || bLower.equals("status") || bLower.equals("help")) {
+            appendMsg("ai", mcp().statusSummaryText(), null, null);
+            return true;
+        }
+        if (bLower.equals("open") || bLower.equals("ui") || bLower.equals("settings")) {
+            openMcpActivity(null);
+            appendMsg("ai", "Opened MCP settings — paste any MCP server URL and tap Save & Connect.", null, null);
+            return true;
+        }
+        if (bLower.equals("add")) {
+            openMcpActivity(null);
+            appendMsg("ai", "Opening MCP settings to add a server URL…", null, null);
+            return true;
+        }
+        if (bLower.startsWith("add ")) {
+            String arg = body.substring(4).trim();
+            String urlPart = arg.split("\\s+")[0];
+            String namePart = arg.substring(urlPart.length()).trim();
+            addMcpServerAsync(urlPart, namePart);
+            return true;
+        }
+        if (bLower.equals("connect") || bLower.startsWith("connect ")) {
+            final String target = body.length() > 7 ? body.substring(7).trim() : "";
+            final String cid = chat.id;
+            final long t = appendMsg("ai", "Connecting to MCP " + (target.isEmpty() ? "servers" : "\"" + target + "\"") + "…", null, null);
+            new Thread(new Runnable() { public void run() {
+                final String res = mcp().connectNamedSync(target);
+                deliverAsyncResult(cid, t, res, null, null);
+            }}, "mcp-connect").start();
+            return true;
+        }
+        if (bLower.equals("disconnect") || bLower.startsWith("disconnect ")) {
+            final String target = body.length() > 10 ? body.substring(10).trim() : "";
+            final String cid = chat.id;
+            final long t = appendMsg("ai", "Disconnecting…", null, null);
+            new Thread(new Runnable() { public void run() {
+                final String res = mcp().disconnectNamed(target);
+                deliverAsyncResult(cid, t, res, null, null);
+            }}, "mcp-disconnect").start();
+            return true;
+        }
+        if (bLower.equals("servers") || bLower.equals("list")) {
+            appendMsg("ai", mcp().statusSummaryText(), null, null);
+            return true;
+        }
+        if (bLower.equals("tools") || bLower.startsWith("tools ") || bLower.equals("tools")) {
+            final String filter = body.length() > 5 ? body.substring(5).trim().toLowerCase(Locale.US) : "";
+            if (mcp().getAllConnectedTools().isEmpty() && !mcp().listServers().isEmpty()) {
+                final String cid = chat.id;
+                final long t = appendMsg("ai", "Connecting to MCP servers and fetching tools…", null, null);
+                new Thread(new Runnable() { public void run() {
+                    mcp().connectAllEnabledSync(false, true);
+                    deliverAsyncResult(cid, t, mcp().filteredToolsText(filter), null, null);
+                }}, "mcp-tools").start();
+            } else {
+                appendMsg("ai", mcp().filteredToolsText(filter), null, null);
+            }
+            return true;
+        }
+        if (bLower.equals("resources")) {
+            if (mcp().getAllConnectedResources().isEmpty() && !mcp().listServers().isEmpty()) {
+                final String cid = chat.id;
+                final long t = appendMsg("ai", "Connecting and listing MCP resources…", null, null);
+                new Thread(new Runnable() { public void run() {
+                    mcp().connectAllEnabledSync(false, true);
+                    deliverAsyncResult(cid, t, mcp().resourcesListText(), null, null);
+                }}, "mcp-resources").start();
+            } else {
+                appendMsg("ai", mcp().resourcesListText(), null, null);
+            }
+            return true;
+        }
+        if (bLower.equals("prompts")) {
+            if (mcp().getAllConnectedPrompts().isEmpty() && !mcp().listServers().isEmpty()) {
+                final String cid = chat.id;
+                final long t = appendMsg("ai", "Connecting and listing MCP prompts…", null, null);
+                new Thread(new Runnable() { public void run() {
+                    mcp().connectAllEnabledSync(false, true);
+                    deliverAsyncResult(cid, t, mcp().promptsListText(), null, null);
+                }}, "mcp-prompts").start();
+            } else {
+                appendMsg("ai", mcp().promptsListText(), null, null);
+            }
+            return true;
+        }
+        if (bLower.startsWith("read ") || bLower.equals("read")) {
+            final String uri = body.length() > 4 ? body.substring(4).trim() : "";
+            if (uri.isEmpty()) { appendMsg("ai", "Usage: /mcp read <uri>  (see /mcp resources for URIs)", null, null); return true; }
+            final String cid = chat.id;
+            final long t = appendMsg("ai", "Reading MCP resource " + uri + "…", null, null);
+            new Thread(new Runnable() { public void run() {
+                String out = mcp().readResourceByUriSync(uri);
+                deliverAsyncResult(cid, t, "MCP Resource " + uri + ":\n\n" + out, null, null);
+            }}, "mcp-read").start();
+            return true;
+        }
+        if (bLower.startsWith("call ") || bLower.equals("call")) {
+            String rest = body.length() > 4 ? body.substring(4).trim() : "";
+            if (rest.isEmpty()) { appendMsg("ai", "Usage: /mcp call <tool> [key=value args or JSON]", null, null); return true; }
+            String toolRef = rest.split("\\s+")[0];
+            String argsText = rest.substring(toolRef.length()).trim();
+            runNamedToolAsync(toolRef, argsText, text);
+            return true;
+        }
+
+        appendMsg("ai", "MCP commands:\n"
+                + "/mcp — status & servers\n"
+                + "/mcp open — open MCP manager screen\n"
+                + "/mcp add <url> [name] — save & connect by URL\n"
+                + "/mcp connect [name] — connect enabled (or matching) servers\n"
+                + "/mcp disconnect [name] — disconnect\n"
+                + "/mcp tools [filter] — list tools\n"
+                + "/mcp resources — list resources\n"
+                + "/mcp read <uri> — read a resource\n"
+                + "/mcp prompts — list prompts\n"
+                + "/mcp call <tool> [args] — run a tool\n"
+                + "@toolname args — run any MCP tool in chat", null, null);
+        return true;
+    }
+
+    private void addMcpServerAsync(final String rawUrl, final String namePart) {
+        final String url = McpManager.normalizeUrl(rawUrl);
+        if (!McpManager.isValidHttpUrl(url)) {
+            appendMsg("ai", "That doesn't look like a valid MCP server URL: \"" + rawUrl + "\"\nUse http:// or https:// (e.g. /mcp add https://mcp.deepwiki.com/mcp)", null, null);
+            return;
+        }
+        final String cid = chat.id;
+        final long t = appendMsg("ai", "Adding MCP server " + url + " and connecting…", null, null);
+        new Thread(new Runnable() { public void run() {
+            McpServerConfig cfg = new McpServerConfig();
+            cfg.url = url;
+            cfg.name = namePart.isEmpty() ? deriveNameFromUrl(url) : namePart;
+            cfg.transport = "auto";
+            cfg.enabled = true;
+            mcp().saveServer(cfg);
+            final McpManager.ServerState st = mcp().connectNamedStateForId(cfg.id);
+            String msg;
+            if (st.connected) {
+                StringBuilder sb = new StringBuilder("Connected to MCP server \"" + st.serverName + "\" at " + url + "!\n");
+                sb.append(st.statusMessage).append("\n\n");
+                if (!st.tools.isEmpty()) {
+                    sb.append("Top tools (tap or type @toolname args):\n");
+                    int n = 0;
+                    for (McpModels.ToolInfo ti : st.tools) {
+                        sb.append("• @").append(ti.name).append(" — ").append(ti.paramSummary()).append("\n");
+                        if (++n >= 8) break;
+                    }
+                }
+                sb.append("\nMCP tools are now active in your chat.");
+                msg = sb.toString();
+            } else {
+                msg = "Saved MCP server " + url + ", but connection failed:\n" + st.statusMessage
+                        + "\n\nTips: check the URL path (often /mcp or /sse), check Wi-Fi/network reachability, or open MCP settings to add a Bearer token / custom headers.";
+            }
+            deliverAsyncResult(cid, t, msg, null, null);
+            runOnUiThread(new Runnable() { public void run() { refreshAll(); }});
+        }}, "mcp-add").start();
+    }
+
+    private static String deriveNameFromUrl(String url) {
+        try {
+            java.net.URL u = new java.net.URL(url);
+            String h = u.getHost();
+            if (h != null) {
+                h = h.replaceFirst("^www\\.", "");
+                if (h.startsWith("mcp.")) h = h.substring(4);
+                int dot = h.indexOf('.');
+                if (dot > 0) h = h.substring(0, dot);
+                if (!h.isEmpty()) return Character.toUpperCase(h.charAt(0)) + h.substring(1);
+            }
+        } catch (Exception ignored) {}
+        return "MCP Server";
+    }
+
+    private boolean tryHandleAtTool(final String text) {
+        String rest = text.substring(1).trim();
+        if (rest.isEmpty()) return false;
+        int sp = rest.indexOf(' ');
+        String ref = sp > 0 ? rest.substring(0, sp) : rest;
+        String argsText = sp > 0 ? rest.substring(sp + 1).trim() : "";
+        if (!ref.matches("[A-Za-z0-9_][A-Za-z0-9_/-]*")) return false;
+
+        McpModels.ToolInfo cached = mcp().findTool(ref, false);
+        if (cached != null) {
+            executeToolMatchAsync(cached, argsText, text, false);
+            return true;
+        }
+        if (!mcp().listServers().isEmpty()) {
+            final String cid = chat.id;
+            final String fRef = ref, fArgs = argsText;
+            final long t = appendMsg("ai", "🔌 Looking for MCP tool @" + ref + "…", null, null);
+            new Thread(new Runnable() { public void run() {
+                McpModels.ToolInfo found = mcp().findTool(fRef, true);
+                if (found != null) {
+                    McpModels.ToolResult r = mcp().callToolArgsSync(found.serverId, found.name, McpArgBuilder.buildFromNatural(found, fArgs.isEmpty() ? text : fArgs, true));
+                    String[] pa = postProcessToolResult(r);
+                    deliverAsyncResult(cid, t, pa[0], pa.length > 1 ? pa[1] : null, pa.length > 2 ? pa[2] : null);
+                } else {
+                    deliverAsyncResult(cid, t, "Tool @" + ref + " not found on MCP servers.\n\n" + mcp().filteredToolsText(""), null, null);
+                }
+            }}, "mcp-at").start();
+            return true;
+        }
+        return false;
+    }
+
+    private void runNamedToolAsync(final String toolRef, final String argsText, final String naturalText) {
+        final String cid = chat.id;
+        final long t = appendMsg("ai", "🔌 Calling MCP tool " + toolRef + "…", null, null);
+        new Thread(new Runnable() { public void run() {
+            McpModels.ToolResult r = mcp().callToolSync(toolRef, argsText, naturalText, true);
+            String[] pa = postProcessToolResult(r);
+            deliverAsyncResult(cid, t, pa[0], pa.length > 1 ? pa[1] : null, pa.length > 2 ? pa[2] : null);
+        }}, "mcp-named-call").start();
+    }
+
+    private void executeToolMatchAsync(final McpModels.ToolInfo tool, final String argsText, final String naturalText, final boolean autoMatched) {
+        final String cid = chat.id;
+        final String ph = (autoMatched ? "🔌 Using MCP tool " : "🔌 Calling MCP tool ") + tool.name + " (" + tool.serverName + ")…";
+        final long t = appendMsg("ai", ph, null, null);
+        new Thread(new Runnable() { public void run() {
+            try {
+                JSONObject args;
+                if (argsText != null && !argsText.trim().isEmpty()) {
+                    args = McpArgBuilder.buildArgs(tool.inputSchema, argsText);
+                    JSONObject nat = McpArgBuilder.buildFromNatural(tool, naturalText != null ? naturalText : argsText, true);
+                    for (String req : tool.requiredParams()) {
+                        if (args.isNull(req) && !nat.isNull(req)) {
+                            try { args.put(req, nat.opt(req)); } catch (Exception ignored) {}
+                        }
+                    }
+                } else {
+                    args = McpArgBuilder.buildFromNatural(tool, naturalText != null ? naturalText : "", true);
+                }
+                McpModels.ToolResult r = mcp().callToolArgsSync(tool.serverId, tool.name, args);
+                String[] pa = postProcessToolResultWithArgs(r, args, autoMatched);
+                deliverAsyncResult(cid, t, pa[0], pa.length > 1 ? pa[1] : null, pa.length > 2 ? pa[2] : null);
+            } catch (Exception e) {
+                deliverAsyncResult(cid, t, "MCP tool error: " + (e.getMessage() == null ? e.toString() : e.getMessage()), null, null);
+            }
+        }}, "mcp-match-call").start();
+    }
+
+    private String[] postProcessToolResult(McpModels.ToolResult r) {
+        return postProcessToolResultWithArgs(r, null, false);
+    }
+
+    private String[] postProcessToolResultWithArgs(McpModels.ToolResult r, JSONObject args, boolean autoMatched) {
+        StringBuilder sb = new StringBuilder();
+        String srv = r.serverName == null ? "" : r.serverName;
+        String tool = r.toolName == null ? "" : r.toolName;
+        if (!tool.isEmpty()) {
+            sb.append("🔌 MCP · ").append(srv.isEmpty() ? "" : srv + " / ").append(tool);
+            if (args != null && args.length() > 0) sb.append("\nArgs: ").append(args.toString());
+            sb.append("\n\n");
+        }
+        if (r.isError) sb.append("⚠ ");
+        sb.append(r.displayText());
+
+        String attachPath = null, attachType = null;
+        if (r.images != null && !r.images.isEmpty()) {
+            String p = mcp().saveImageBlock(r.images.get(0));
+            if (p != null) { attachPath = p; attachType = "image"; }
+            if (r.images.size() > 1) sb.append("\n\n(").append(r.images.size()).append(" images returned — attached the first image.)");
+        }
+
+        if (mcp().isLearnFromMcpEnabled() && !r.isError && !tool.isEmpty()) {
+            final String learnLabel = ("MCP " + tool + (args != null ? " " + args.toString() : "")).length() > 240
+                    ? ("MCP " + tool + (args != null ? " " + args.toString() : "")).substring(0, 240)
+                    : ("MCP " + tool + (args != null ? " " + args.toString() : ""));
+            final String learnText = r.displayText();
+            final LocalModelEngine eng = engine;
+            new Thread(new Runnable() { public void run() {
+                try { McpManager.trainModelOnResult(eng, learnLabel, learnText); eng.save(); } catch (Exception ignored) {}
+            }}, "mcp-learn").start();
+        }
+        return new String[]{sb.toString(), attachPath, attachType};
+    }
+
+    /** Persist updated message text to disk immediately and refresh UI if visible. Safe against chat switching. */
+    private void deliverAsyncResult(final String chatId, final long msgTime, final String newText, final String ap, final String at) {
+        try {
+            Store.Chat disk = store.loadChat(chatId);
+            if (disk != null) {
+                for (Store.Message m : disk.messages) {
+                    if (m.time == msgTime) {
+                        m.text = newText;
+                        if (ap != null) { m.attachmentPath = ap; m.attachmentType = at; }
+                        break;
+                    }
+                }
+                disk.updated = System.currentTimeMillis();
+                store.saveChat(disk);
+            }
+        } catch (Exception ignored) {}
+
+        runOnUiThread(new Runnable() { public void run() {
+            try {
+                if (chat != null && chat.id.equals(chatId)) {
+                    for (Store.Message m : chat.messages) {
+                        if (m.time == msgTime) {
+                            m.text = newText;
+                            if (ap != null) { m.attachmentPath = ap; m.attachmentType = at; }
+                            break;
+                        }
+                    }
+                    chat.updated = System.currentTimeMillis();
+                    refreshAll();
+                }
+            } catch (Exception ignored) {}
+        }});
     }
 
     private void clearPending() {
@@ -507,14 +905,19 @@ public class MainActivity extends Activity {
         renderAttachPreview();
     }
 
-    private void appendMsg(String role, String text, String ap, String at) {
-        if (chat.title.equals("New chat") && "user".equals(role) && !text.startsWith("/")) {
+    private long appendMsg(String role, String text, String ap, String at) {
+        if (chat.title.equals("New chat") && "user".equals(role) && !text.startsWith("/") && !text.startsWith("@")) {
             chat.title = text.length() > 32 ? text.substring(0, 32) + "…" : text;
         }
-        chat.messages.add(new Store.Message(role, text, ap, at, System.currentTimeMillis()));
+        long t = System.currentTimeMillis();
+        Set<Long> used = new HashSet<Long>();
+        for (Store.Message m : chat.messages) used.add(m.time);
+        while (used.contains(t)) t++;
+        chat.messages.add(new Store.Message(role, text, ap, at, t));
         chat.updated = System.currentTimeMillis();
         store.saveChat(chat);
         refreshAll();
+        return t;
     }
 
     private String handleCommand(String cmdLine) {
@@ -611,7 +1014,14 @@ public class MainActivity extends Activity {
                     + "/restrict rule   - add restriction\n"
                     + "/restrictions / /unrestrict #\n"
                     + "/name NewName\n"
-                    + "/imagine <topic>   - creative mix of learned words";
+                    + "/imagine <topic>   - creative mix of learned words\n\nMCP (external tools by URL):\n"
+                    + "/mcp   - status, servers, help\n"
+                    + "/mcp open   - open MCP manager screen\n"
+                    + "/mcp add <url>   - connect an MCP server by URL\n"
+                    + "/mcp tools   - list MCP tools\n"
+                    + "/mcp call <tool> <args>   - call a tool\n"
+                    + "@toolname <args>   - run a tool in chat\n"
+                    + "Or just ask naturally — matching safe MCP tools run automatically!";
         }
         return "Unknown command. Type /help for commands.";
     }
