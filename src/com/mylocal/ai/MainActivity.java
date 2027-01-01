@@ -2,6 +2,7 @@ package com.mylocal.ai;
 
 import com.mylocal.ui.Ui;
 import com.mylocal.mcp.*;
+import com.mylocal.plugins.*;
 import org.json.JSONObject;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -31,6 +32,7 @@ import java.util.*;
 public class MainActivity extends Activity {
     private Store store;
     private McpManager mcpManager;
+    private PluginCommands pluginCommands;
     private LocalModelEngine engine;
     private Store.Chat chat;
 
@@ -97,6 +99,42 @@ public class MainActivity extends Activity {
             input.setSelection(input.getText().length());
             intent.removeExtra("prefillText");
         }
+        String runSkillId = intent.getStringExtra("runSkillId");
+        if (runSkillId != null && !runSkillId.isEmpty()) {
+            final String runArgs = intent.getStringExtra("runSkillArgs");
+            intent.removeExtra("runSkillId");
+            intent.removeExtra("runSkillArgs");
+            final SkillItem item = SkillStore.get(this).getById(runSkillId);
+            if (item != null) {
+                final LocalModelEngine eng = engine;
+                final String cid = chat.id;
+                final long t = appendMsg("ai", "⏳ Running " + item.typeLabel() + " " + item.name + "…", null, null);
+                new Thread(new Runnable() { public void run() {
+                    String out = pluginsCmd().runItemDirect(item, runArgs == null ? "" : runArgs, eng);
+                    deliverAsyncResult(cid, t, out, null, null);
+                }}, "plugin-intent-skill").start();
+            }
+        }
+        String runPrompt = intent.getStringExtra("runPrompt");
+        if (runPrompt != null && !runPrompt.trim().isEmpty() && input != null) {
+            intent.removeExtra("runPrompt");
+            input.setText(runPrompt.trim());
+            input.post(new Runnable() { public void run() { sendMessage(); } });
+        }
+    }
+
+    private PluginCommands pluginsCmd() {
+        if (pluginCommands == null) pluginCommands = new PluginCommands(this);
+        return pluginCommands;
+    }
+
+    private void openPluginsActivity(String tab, String installUrl, String openMarketplace) {
+        Intent i = new Intent(this, PluginsActivity.class);
+        if (engine != null) i.putExtra("modelId", engine.getModelId());
+        if (tab != null && !tab.isEmpty()) i.putExtra("tab", tab);
+        if (installUrl != null && !installUrl.isEmpty()) i.putExtra("install_url", installUrl);
+        if (openMarketplace != null && !openMarketplace.isEmpty()) i.putExtra("open_marketplace", openMarketplace);
+        startActivity(i);
     }
 
     private void loadOrCreateState() {
@@ -169,10 +207,20 @@ public class MainActivity extends Activity {
         TextView mcpBtn = smallBtn("MCP");
         mcpBtn.setTextColor(GREEN);
         mcpBtn.setTypeface(null, 1);
+        mcpBtn.setPadding(dp(8), dp(7), dp(8), dp(7));
         mcpBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
             openMcpActivity(null);
         }});
         row1.addView(mcpBtn);
+
+        TextView plugBtn = smallBtn("Plugins");
+        plugBtn.setTextColor(Color.parseColor("#FFD166"));
+        plugBtn.setTypeface(null, 1);
+        plugBtn.setPadding(dp(8), dp(7), dp(8), dp(7));
+        plugBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            openPluginsActivity(null, null, null);
+        }});
+        row1.addView(plugBtn);
         top.addView(row1);
 
         LinearLayout row2 = new LinearLayout(this);
@@ -347,7 +395,7 @@ public class MainActivity extends Activity {
         messageContainer.removeAllViews();
         if (chat.messages.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("This is " + engine.getModelName() + ", your own local model.\nI remember everything you teach me.\n\n• Teach: /train question => answer\n• Add fact: /remember fact\n• Select what to forget: /forget\n• Forget matching text: /forget <words>\n• Or tap Train for the full trainer.\n• Connect MCP tools: /mcp add <url> or tap MCP.");
+            empty.setText("This is " + engine.getModelName() + ", your own local model.\nI remember everything you teach me.\n\n• Teach: /train question => answer\n• Add fact: /remember fact\n• Select what to forget: /forget\n• Forget matching text: /forget <words>\n• Or tap Train for the full trainer.\n• Connect MCP tools: /mcp add <url> or tap MCP.\n• Claude skills & plugins: tap Plugins or /plugin install <github-url>.\n• GitHub in chat: @github issues <owner/repo> or /github help");
             empty.setTextColor(Color.parseColor("#8AA39B"));
             empty.setTextSize(14);
             empty.setGravity(Gravity.CENTER);
@@ -513,6 +561,7 @@ public class MainActivity extends Activity {
         // Handle MCP & tool slash commands (some are asynchronous)
         if (text.startsWith("/")) {
             if (tryHandleMcpCommand(text, ap, at)) return;
+            if (tryHandlePluginCommand(text, ap, at)) return;
             String reply = handleCommand(text);
             appendMsg("user", text, ap, at);
             clearPending();
@@ -526,6 +575,21 @@ public class MainActivity extends Activity {
         // Explicit @tool invocation
         if (!text.isEmpty() && text.startsWith("@") && tryHandleAtTool(text)) {
             return;
+        }
+
+        // @github natural connector (real GitHub API on background thread)
+        if (!text.isEmpty() && text.toLowerCase(Locale.US).startsWith("@github")) {
+            runNaturalPluginAsync(text);
+            return;
+        }
+
+        // Conservative auto-trigger Claude skills (pure local match first; network only runs off UI thread)
+        if (!text.isEmpty() && isAutoSkillsGlobalEnabled()) {
+            SkillItem autoSkill = SkillStore.get(this).findAutoTrigger(text);
+            if (autoSkill != null) {
+                runNaturalPluginAsync(text);
+                return;
+            }
         }
 
         // Automatic MCP tool matching (uses in-memory cached tools: zero delay for non-matching chat)
@@ -545,6 +609,58 @@ public class MainActivity extends Activity {
 
         String reply = engine.generate(text.isEmpty() ? "attachment" : text);
         appendMsg("ai", reply, null, null);
+    }
+
+    // ================= PLUGIN / SKILL / CONNECTOR INTEGRATION =================
+
+    private boolean isAutoSkillsGlobalEnabled() {
+        return getSharedPreferences("mylocal_plugins_prefs", MODE_PRIVATE).getBoolean("auto_skills_global", true);
+    }
+
+    private boolean tryHandlePluginCommand(final String text, final String ap, final String at) {
+        if (!pluginsCmd().isPluginSlash(text)) return false;
+        appendMsg("user", text, ap, at);
+        clearPending();
+
+        if (pluginsCmd().shouldOpenUi(text)) {
+            openPluginsActivity(null, null, null);
+            appendMsg("ai", "Opened Plugins & Connectors — install Claude skills/plugins from GitHub or ZIP/.skill, browse Marketplaces, or manage GitHub & API connectors.\n\n" + pluginsCmd().listInstalledText(""), null, null);
+            return true;
+        }
+
+        final LocalModelEngine eng = engine;
+        final String cid = chat.id;
+        final long t = appendMsg("ai", "⏳ Running plugin/skill command…", null, null);
+        new Thread(new Runnable() { public void run() {
+            String out;
+            try {
+                out = pluginsCmd().runSlashSync(text, eng, new PluginCommands.Opener() {
+                    public void openPlugins(final String tab, final String installUrl, final String openMarketplace) {
+                        runOnUiThread(new Runnable() { public void run() { openPluginsActivity(tab, installUrl, openMarketplace); } });
+                    }
+                });
+            } catch (Exception e) {
+                out = "Plugin command error: " + (e.getMessage() == null ? e.toString() : e.getMessage());
+            }
+            deliverAsyncResult(cid, t, out, null, null);
+        }}, "plugin-cmd").start();
+        return true;
+    }
+
+    private void runNaturalPluginAsync(final String text) {
+        final LocalModelEngine eng = engine;
+        final String cid = chat.id;
+        final long t = appendMsg("ai", text.toLowerCase(Locale.US).startsWith("@github") ? "🐙 Contacting GitHub…" : "🧩 Running matched skill…", null, null);
+        new Thread(new Runnable() { public void run() {
+            String out;
+            try {
+                out = pluginsCmd().tryNaturalChatSync(text, eng, isAutoSkillsGlobalEnabled());
+                if (out == null) out = eng.generate(text);
+            } catch (Exception e) {
+                out = "Plugin/skill error: " + (e.getMessage() == null ? e.toString() : e.getMessage());
+            }
+            deliverAsyncResult(cid, t, out, null, null);
+        }}, "plugin-natural").start();
     }
 
     // ================= MCP INTEGRATION =================
@@ -1025,9 +1141,15 @@ public class MainActivity extends Activity {
                     + "/mcp tools   - list MCP tools\n"
                     + "/mcp call <tool> <args>   - call a tool\n"
                     + "@toolname <args>   - run a tool in chat\n"
-                    + "Or just ask naturally — matching safe MCP tools run automatically!";
+                    + "Or just ask naturally — matching safe MCP tools run automatically!\n\nPlugins, Claude Skills & GitHub:\n"
+                    + "/plugins or /plugin open  - open Plugins & Connectors\n"
+                    + "/plugin install <github-url>  - install Claude skills/plugins\n"
+                    + "/plugin list  ·  /skills  - list installed skills/commands\n"
+                    + "/skill <name> <args>  ·  /<commandName> <args>\n"
+                    + "/github <op>  or  @github <request>  - GitHub connector\n"
+                    + "/connector list  - weather, Wikipedia & custom REST APIs";
         }
-        return "Unknown command. Type /help for commands.";
+        return "Unknown command. Type /help for commands (or /plugin list for installed skills & plugins).";
     }
 
     private void showForgetPickerDialog() {

@@ -2,6 +2,8 @@ package com.mylocal.ai;
 
 import com.mylocal.ui.Ui;
 import com.mylocal.mcp.*;
+import com.mylocal.plugins.*;
+import android.content.Intent;
 import android.app.Activity;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -25,6 +27,7 @@ public class TerminalActivity extends Activity {
     private volatile boolean running = false;
     private LocalModelEngine engine;
     private String modelId;
+    private PluginCommands pluginCommands;
 
     private static final int MAX_BUF = 60000;
 
@@ -80,7 +83,7 @@ public class TerminalActivity extends Activity {
         LinearLayout quick = new LinearLayout(this);
         quick.setOrientation(LinearLayout.HORIZONTAL);
         quick.setPadding(dp(6), dp(4), dp(6), dp(4));
-        String[] cmds = {"mcp", "mcp tools", "mcp list", "ls", "ls /sdcard", "pwd", "whoami", "uname -a", "df -h", "help", "clear"};
+        String[] cmds = {"plugins", "skills", "github help", "connector list", "mcp", "mcp tools", "ls", "pwd", "help", "clear"};
         for (final String c : cmds) {
             TextView qb = Ui.button(this, c, Color.parseColor("#1B2824"), Color.parseColor("#3DDC97"));
             qb.setTypeface(Typeface.MONOSPACE);
@@ -130,7 +133,7 @@ public class TerminalActivity extends Activity {
         root.addView(inputRow);
 
         setContentView(root);
-        append("MyLocal Device Terminal\nCommands run in Android's built-in shell (sandboxed to app permissions).\nTip: type 'ai <message>' to talk to " + engine.getModelName() + ", or 'mcp' to manage MCP server connections.\n\n");
+        append("MyLocal Device Terminal\nCommands run in Android's built-in shell (sandboxed to app permissions).\nTip: type 'ai <message>' to talk to " + engine.getModelName() + ", 'plugins' for Claude skills/plugins, 'github help' for GitHub, or 'mcp' for MCP.\n\n");
         startShell();
     }
 
@@ -152,10 +155,22 @@ public class TerminalActivity extends Activity {
             append("  mcp         - MCP server status & help\n");
             append("  mcp add <url> [name] - connect an MCP server by URL\n");
             append("  mcp tools   - list tools · mcp call <tool> <args> - run a tool\n");
+            append("Plugin, Claude Skill & GitHub terminal commands (no slash needed):\n");
+            append("  plugins / plugin list   - list installed skills, commands, agents\n");
+            append("  plugin install <url>    - install Claude skills/plugins from GitHub URL\n");
+            append("  plugin open             - open the Plugins & Connectors UI\n");
+            append("  skills [filter]         - list skills · skill <name> [args] - run skill\n");
+            append("  agent <name> [args]     - run agent · /<name> [args] - run installed command\n");
+            append("  github <op>             - repos, issues, read, ls, prs, search_repos…\n");
+            append("  connector list / connector run <name> <input>\n");
             return;
         }
         if (cmd.equals("mcp") || cmd.startsWith("mcp ")) {
             runMcpCommand(cmd.substring(3).trim());
+            return;
+        }
+        if (isTerminalPluginCommand(cmd)) {
+            runPluginCommand(cmd);
             return;
         }
         if (cmd.startsWith("ai ")) {
@@ -174,6 +189,51 @@ public class TerminalActivity extends Activity {
         }}).start();
     }
 
+
+    private PluginCommands pluginsCmd() {
+        if (pluginCommands == null) pluginCommands = new PluginCommands(this);
+        return pluginCommands;
+    }
+
+    private boolean isTerminalPluginCommand(String cmd) {
+        String l = cmd.toLowerCase(java.util.Locale.US);
+        if (l.equals("plugins") || l.startsWith("plugins ") || l.equals("plugin") || l.startsWith("plugin ")
+                || l.equals("skills") || l.startsWith("skills ") || l.equals("skill") || l.startsWith("skill ")
+                || l.equals("agent") || l.startsWith("agent ") || l.equals("github") || l.startsWith("github ")
+                || l.equals("gh") || l.startsWith("gh ") || l.equals("connector") || l.startsWith("connector ")
+                || l.equals("connectors")) return true;
+        if (cmd.startsWith("/") && pluginsCmd().isPluginSlash(cmd)) return true;
+        return false;
+    }
+
+    private void runPluginCommand(final String rawCmd) {
+        append("Running plugin/skill command on background thread…\n");
+        new Thread(new Runnable() { public void run() {
+            String out;
+            try {
+                String slash = rawCmd.startsWith("/") ? rawCmd : ("/" + rawCmd);
+                String trimmed = rawCmd.trim().toLowerCase(java.util.Locale.US);
+                final boolean wantUi = trimmed.equals("plugin open") || trimmed.equals("plugins open") || trimmed.equals("plugin ui")
+                        || trimmed.startsWith("plugin marketplace") || trimmed.equals("plugin connectors");
+                PluginCommands.Opener opener = wantUi ? new PluginCommands.Opener() {
+                    public void openPlugins(final String tab, final String installUrl, final String openMarketplace) {
+                        runOnUiThread(new Runnable() { public void run() {
+                            Intent i = new Intent(TerminalActivity.this, PluginsActivity.class);
+                            i.putExtra("modelId", engine.getModelId());
+                            if (tab != null) i.putExtra("tab", tab);
+                            if (installUrl != null) i.putExtra("install_url", installUrl);
+                            if (openMarketplace != null) i.putExtra("open_marketplace", openMarketplace);
+                            startActivity(i);
+                        }});
+                    }
+                } : null;
+                out = pluginsCmd().runSlashSync(slash, engine, opener);
+            } catch (Exception e) {
+                out = "Error: " + (e.getMessage() == null ? e.toString() : e.getMessage());
+            }
+            append("\n" + out + "\n\n");
+        }}, "term-plugin").start();
+    }
 
     private void runMcpCommand(final String sub) {
         new Thread(new Runnable() { public void run() {
