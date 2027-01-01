@@ -330,7 +330,7 @@ public class TrainActivity extends Activity {
 
     private void renderTextTraining() {
         content.addView(sectionTitle("Train From Text"));
-        content.addView(desc("Paste text for the model to learn words and sentence patterns. Or write one example per line like:\nWhat is my name => My name is Sam"));
+        content.addView(desc("Paste text for the model to learn. Multi-line code and paragraphs stay intact (separate blocks with a blank line). Or write examples like:\nmake a calculator in python => <code>\nTip: for exact code answers, use Prompt → Response above."));
         final EditText txt = field("Paste or type text to learn…", 6);
         content.addView(txt);
 

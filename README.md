@@ -12,7 +12,8 @@ A native Android app for running and training your **own** local AI model entire
 - Learns on-device from:
   - **Prompt → Response examples** (Train tab, `/train question => answer`, or long-press any message → *Teach correct answer*)
   - **Knowledge facts** (add/remove facts anytime so it remembers or unlearns them)
-  - **Free text & imported `.txt` files** (learns vocabulary, sentence retrieval, and n-gram word transitions)
+  - **Free text & imported `.txt` files** (learns vocabulary, coherent passage retrieval, and n-gram word transitions — multi-line code blocks and paragraphs keep their line breaks)
+- **Specificity-aware recall (v1.3.1)** — IDF-weighted content matching with light stemming and two-way coverage gates: teaching *"make me a number guessing using python"* no longer hijacks unrelated Python requests like *"make me a calculator in python"*. Re-teaching the same prompt returns your newest answer, and asking for a different program you haven't taught yet tells you honestly instead of reusing a wrong script.
 - Persists all learned state per model in internal storage (`files/models/<id>/state.json`).
 - **Unlimited permanent memory** — remembers *everything* you teach (facts, Q&A examples, free text) with no caps or expiry, persisted across restarts.
 - **True forgetting** — removing an item deletes it from facts, examples, corpus, **and rebuilds the model's n-gram weights** so nothing of it remains.

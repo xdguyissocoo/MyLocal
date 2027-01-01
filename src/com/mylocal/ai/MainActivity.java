@@ -947,10 +947,14 @@ public class MainActivity extends Activity {
             return "Opened quick train dialog.";
         } else if (lower.startsWith("/train ")) {
             String body = cmdLine.substring(7).trim();
-            String[] pair = body.split("=>");
-            if (pair.length >= 2) {
-                engine.trainExample(pair[0].trim(), pair[1].trim());
-                return "Learned and saved permanently. Total items in memory: " + engine.getTotalMemoryCount();
+            int arrow = body.indexOf("=>");
+            if (arrow > 0) {
+                String q = body.substring(0, arrow).trim();
+                String a = body.substring(arrow + 2).trim();
+                if (!a.isEmpty()) {
+                    engine.trainExample(q, a);
+                    return "Learned and saved permanently. Total items in memory: " + engine.getTotalMemoryCount();
+                }
             }
             if (lower.startsWith("/train q:") && lower.contains(" a:")) {
                 int aIdx = lower.indexOf(" a:");
