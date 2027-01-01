@@ -7,34 +7,59 @@ import java.io.*;
 import java.util.*;
 
 /**
- * A real on-device trainable language model.
- * - Starts with minimal English seed (greetings/basic words).
- * - Learns from user training: prompt->response pairs, facts, and free text.
- * - Uses a token n-gram transition model + learned example memory + knowledge base.
- * - Persists all learned state to internal storage. No network, no external model.
+ * A real on-device trainable language model with persistent, unlimited memory.
+ * - Starts with minimal English seed grammar only (no world knowledge).
+ * - Remembers EVERYTHING you teach (facts, prompt->response examples, free text) with no caps.
+ * - Persists training data to disk and derives n-gram weights & vocabulary from it.
+ * - Forgetting an item removes it everywhere AND rebuilds weights so nothing of it remains.
  */
 public class LocalModelEngine {
-    private static final int MAX_NGRAM = 3;
-    private static final int MAX_GEN_TOKENS = 80;
     private static final Random RNG = new Random();
+
+    private static final String[] SEED_SENTENCES = new String[] {
+        "Hello. I am a local AI model.",
+        "I learn from what you teach me.",
+        "Please teach me about this.",
+        "I do not know that yet. Please teach me.",
+        "Thank you. You are welcome.",
+        "Yes, I can learn that.",
+        "What is your name? Tell me your name.",
+        "You can train me with examples."
+    };
+
+    public static class MemoryEntry {
+        public final String token; // unique stable handle for forgetting
+        public final String kind;  // "fact", "qa", "text"
+        public final String title; // prompt or text
+        public final String body;  // answer (for qa)
+        public MemoryEntry(String token, String kind, String title, String body) {
+            this.token = token; this.kind = kind; this.title = title; this.body = body;
+        }
+        public String displayLabel() {
+            if ("qa".equals(kind)) return "[Q&A] " + (title.isEmpty() ? "(any)" : title) + " → " + body;
+            if ("fact".equals(kind)) return "[Fact] " + title;
+            return "[Text] " + title;
+        }
+        public String searchableText() {
+            if ("qa".equals(kind)) return (title + " " + body).toLowerCase(Locale.US);
+            return title.toLowerCase(Locale.US);
+        }
+    }
 
     private final Context ctx;
     private String modelName = "MyModel";
     private String modelId = "default";
 
-    // ngram transitions: "w1 w2" -> list of next tokens (weighted by frequency via repetition)
-    private final Map<String, List<String>> transitions = new HashMap<String, List<String>>();
-    // learned prompt-response examples
-    private final List<String[]> examples = new ArrayList<String[]>();
-    // knowledge facts the user taught
+    // Complete learned memory — NEVER truncated
     private final List<String> knowledge = new ArrayList<String>();
-    // raw sentences/text the model has learned (for retrieval + generation)
-    private final List<String> corpus = new ArrayList<String>();
-    // restrictions/rules (things the model should refuse or follow)
+    private final List<String[]> examples = new ArrayList<String[]>(); // {prompt, response}
+    private final List<String> corpus = new ArrayList<String>();       // free text sentences taught
     private final List<String> restrictions = new ArrayList<String>();
-    // vocabulary / known words
+
+    // Derived weights (rebuilt from memory on load/forget so forgetting is exact)
+    private final Map<String, Map<String, Integer>> transitions = new HashMap<String, Map<String, Integer>>();
     private final Set<String> vocab = new LinkedHashSet<String>();
-    // training stats
+
     private int trainedSamples = 0;
     private long lastTrained = 0;
 
@@ -42,10 +67,7 @@ public class LocalModelEngine {
         this.ctx = ctx.getApplicationContext();
         this.modelId = safeId(modelId);
         load();
-        if (vocab.isEmpty()) {
-            seedMinimalEnglish();
-            save();
-        }
+        rebuildModelFromMemory();
     }
 
     public static String safeId(String s) {
@@ -59,6 +81,7 @@ public class LocalModelEngine {
         return d;
     }
     private File stateFile() { return new File(modelDir(), "state.json"); }
+    private File corpusFile() { return new File(modelDir(), "corpus.txt"); }
 
     public synchronized String getModelName() { return modelName; }
     public synchronized void setModelName(String name) {
@@ -69,44 +92,39 @@ public class LocalModelEngine {
     public synchronized int getVocabSize() { return vocab.size(); }
     public synchronized int getKnowledgeCount() { return knowledge.size(); }
     public synchronized int getRestrictionCount() { return restrictions.size(); }
+    public synchronized int getExampleCount() { return examples.size(); }
+    public synchronized int getTextMemoryCount() { return corpus.size(); }
+    public synchronized int getTotalMemoryCount() { return knowledge.size() + examples.size() + corpus.size(); }
+
     public synchronized List<String> getKnowledge() { return new ArrayList<String>(knowledge); }
     public synchronized List<String> getRestrictions() { return new ArrayList<String>(restrictions); }
     public synchronized List<String[]> getExamples() { return new ArrayList<String[]>(examples); }
-    public synchronized boolean removeExample(int index) {
-        if (index < 0 || index >= examples.size()) return false;
-        examples.remove(index);
-        save();
-        return true;
-    }
 
-    private void seedMinimalEnglish() {
-        // Minimal English seed so the model has basic tokens and grammar, not world knowledge.
-        String[] seeds = new String[] {
-            "Hello. I am a local AI model.",
-            "I learn from what you teach me.",
-            "Please teach me about this.",
-            "I do not know that yet. Please teach me.",
-            "Thank you. You are welcome.",
-            "Yes, I can learn that.",
-            "What is your name? Tell me your name.",
-            "You can train me with examples."
-        };
-        for (String s : seeds) { learnTextInternal(s); }
-        // Keep only natural language transitions from seeds (skip seed corpus retrieval so unknown answers stay honest)
-        corpus.clear();
-        trainedSamples = 0;
+    public synchronized List<MemoryEntry> listMemory() {
+        List<MemoryEntry> out = new ArrayList<MemoryEntry>();
+        for (int i = 0; i < knowledge.size(); i++) {
+            String t = knowledge.get(i);
+            out.add(new MemoryEntry("fact:" + t, "fact", t, ""));
+        }
+        for (int i = 0; i < examples.size(); i++) {
+            String[] p = examples.get(i);
+            out.add(new MemoryEntry("qa:" + p[0] + "\u0001" + p[1], "qa", p[0], p[1]));
+        }
+        for (int i = 0; i < corpus.size(); i++) {
+            String t = corpus.get(i);
+            out.add(new MemoryEntry("text:" + t, "text", t, ""));
+        }
+        return out;
     }
 
     public synchronized void resetModel() {
-        transitions.clear();
-        examples.clear();
         knowledge.clear();
+        examples.clear();
         corpus.clear();
         restrictions.clear();
-        vocab.clear();
         trainedSamples = 0;
         lastTrained = 0;
-        seedMinimalEnglish();
+        rebuildModelFromMemory();
         save();
     }
 
@@ -114,9 +132,14 @@ public class LocalModelEngine {
         if (response == null || response.trim().isEmpty()) return;
         String p = prompt == null ? "" : prompt.trim();
         String r = response.trim();
-        examples.add(new String[]{p, r});
-        learnTextInternal(p);
-        learnTextInternal(r);
+        boolean exists = false;
+        for (String[] ex : examples) {
+            if (ex[0].equals(p) && ex[1].equals(r)) { exists = true; break; }
+        }
+        if (!exists) examples.add(new String[]{p, r});
+        // Learn prompt and response grammar; reinforcement from repetition
+        learnTokensIntoModel(p);
+        learnTokensIntoModel(r);
         trainedSamples++;
         lastTrained = System.currentTimeMillis();
         save();
@@ -124,7 +147,6 @@ public class LocalModelEngine {
 
     public synchronized void trainText(String text) {
         if (text == null || text.trim().isEmpty()) return;
-        // Split into line pairs or sentences as training material
         String[] lines = text.split("\\n+");
         for (String line : lines) {
             String t = line.trim();
@@ -137,7 +159,8 @@ public class LocalModelEngine {
                 for (String s : sentences) {
                     String st = s.trim();
                     if (st.isEmpty()) continue;
-                    learnTextInternal(st);
+                    addTextToCorpus(st);
+                    learnTokensIntoModel(st);
                     trainedSamples++;
                 }
             }
@@ -146,8 +169,14 @@ public class LocalModelEngine {
         save();
     }
 
+    private void addTextToCorpus(String st) {
+        String clean = st.replace("\n", " ").replace("\r", " ").trim();
+        if (clean.isEmpty()) return;
+        if (!corpus.contains(clean)) corpus.add(clean);
+    }
+
     private String[] parsePair(String t) {
-        String lower = t.toLowerCase();
+        String lower = t.toLowerCase(Locale.US);
         if (lower.startsWith("q:") && lower.contains("a:")) {
             int a = lower.indexOf("a:");
             String q = t.substring(2, a).trim();
@@ -171,21 +200,64 @@ public class LocalModelEngine {
 
     public synchronized void addKnowledge(String fact) {
         if (fact == null || fact.trim().isEmpty()) return;
-        String f = fact.trim();
-        if (!knowledge.contains(f)) {
-            knowledge.add(f);
-            learnTextInternal(f);
-            trainedSamples++;
-            lastTrained = System.currentTimeMillis();
-            save();
-        }
+        String f = fact.trim().replace("\n", " ");
+        if (!knowledge.contains(f)) knowledge.add(f);
+        learnTokensIntoModel(f);
+        trainedSamples++;
+        lastTrained = System.currentTimeMillis();
+        save();
     }
 
     public synchronized boolean removeKnowledge(int index) {
         if (index < 0 || index >= knowledge.size()) return false;
         knowledge.remove(index);
-        save();
+        afterMemoryChange();
         return true;
+    }
+
+    public synchronized boolean removeExample(int index) {
+        if (index < 0 || index >= examples.size()) return false;
+        examples.remove(index);
+        afterMemoryChange();
+        return true;
+    }
+
+    /** Forget specific items chosen by the user (via tokens from listMemory()). */
+    public synchronized int forgetByTokens(Collection<String> tokens) {
+        if (tokens == null || tokens.isEmpty()) return 0;
+        Set<String> want = new HashSet<String>(tokens);
+        int removed = 0;
+
+        for (int i = knowledge.size() - 1; i >= 0; i--) {
+            if (want.contains("fact:" + knowledge.get(i))) { knowledge.remove(i); removed++; }
+        }
+        for (int i = examples.size() - 1; i >= 0; i--) {
+            String[] ex = examples.get(i);
+            if (want.contains("qa:" + ex[0] + "\u0001" + ex[1])) { examples.remove(i); removed++; }
+        }
+        for (int i = corpus.size() - 1; i >= 0; i--) {
+            if (want.contains("text:" + corpus.get(i))) { corpus.remove(i); removed++; }
+        }
+        if (removed > 0) afterMemoryChange();
+        return removed;
+    }
+
+    /** Forget every learned item containing the given text/keyword. */
+    public synchronized int forgetMatching(String query) {
+        if (query == null) return 0;
+        String q = query.trim().toLowerCase(Locale.US);
+        if (q.isEmpty()) return 0;
+        List<String> toRemove = new ArrayList<String>();
+        for (MemoryEntry m : listMemory()) {
+            if (m.searchableText().contains(q)) toRemove.add(m.token);
+        }
+        return forgetByTokens(toRemove);
+    }
+
+    private void afterMemoryChange() {
+        rebuildModelFromMemory();
+        lastTrained = System.currentTimeMillis();
+        save();
     }
 
     public synchronized void addRestriction(String rule) {
@@ -204,21 +276,34 @@ public class LocalModelEngine {
         return true;
     }
 
-    private void learnTextInternal(String text) {
+    // ================= MODEL WEIGHTS =================
+
+    private void rebuildModelFromMemory() {
+        transitions.clear();
+        vocab.clear();
+        // Base English grammar seed (not user memory)
+        for (String s : SEED_SENTENCES) learnTokensIntoModel(s);
+        // Everything the user taught
+        for (String k : knowledge) learnTokensIntoModel(k);
+        for (String[] ex : examples) {
+            if (!ex[0].isEmpty()) learnTokensIntoModel(ex[0]);
+            learnTokensIntoModel(ex[1]);
+        }
+        for (String c : corpus) learnTokensIntoModel(c);
+    }
+
+    private void learnTokensIntoModel(String text) {
         List<String> tokens = tokenize(text);
         if (tokens.isEmpty()) return;
-        String t = text.trim();
-        if (!t.isEmpty()) {
-            corpus.add(t);
-            if (corpus.size() > 2000) corpus.remove(0);
-        }
         for (String tk : tokens) vocab.add(tk);
-        // build n-gram transitions up to MAX_NGRAM
+
         List<String> padded = new ArrayList<String>();
         padded.add("<s>");
         padded.addAll(tokens);
         padded.add("</s>");
-        for (int n = 1; n <= MAX_NGRAM; n++) {
+
+        // Build contexts of order 1 and 2 (keeps memory footprint reasonable while exact)
+        for (int n = 1; n <= 2; n++) {
             for (int i = 0; i + n < padded.size(); i++) {
                 StringBuilder key = new StringBuilder();
                 for (int j = 0; j < n; j++) {
@@ -226,72 +311,73 @@ public class LocalModelEngine {
                     key.append(padded.get(i + j));
                 }
                 String next = padded.get(i + n);
-                String k = key.toString().toLowerCase();
-                List<String> list = transitions.get(k);
-                if (list == null) { list = new ArrayList<String>(); transitions.put(k, list); }
-                list.add(next);
-                // cap list size to avoid unbounded growth, keep random sample
-                if (list.size() > 200) {
-                    List<String> trimmed = new ArrayList<String>(200);
-                    for (int ti = 0; ti < 200; ti++) trimmed.add(list.get(RNG.nextInt(list.size())));
-                    transitions.put(k, trimmed);
-                }
+                String k = key.toString().toLowerCase(Locale.US);
+                Map<String, Integer> dist = transitions.get(k);
+                if (dist == null) { dist = new HashMap<String, Integer>(); transitions.put(k, dist); }
+                Integer c = dist.get(next);
+                dist.put(next, c == null ? 1 : (c + 1));
             }
+        }
+        // Also sentence-start contexts
+        String first = tokens.get(0).toLowerCase(Locale.US);
+        Map<String, Integer> startDist = transitions.get("\u0000start:" + first);
+        if (startDist == null) { startDist = new HashMap<String, Integer>(); transitions.put("\u0000start:" + first, startDist); }
+        for (int i = 0; i < tokens.size(); i++) {
+            String tk = tokens.get(i);
+            Integer c = startDist.get(tk);
+            startDist.put(tk, c == null ? 1 : c + 1);
         }
     }
 
     private List<String> tokenize(String text) {
         List<String> out = new ArrayList<String>();
         if (text == null) return out;
-        // keep basic punctuation attached lightly by splitting on whitespace
         String cleaned = text.replace("\r", " ").replace("\n", " ").trim();
         if (cleaned.isEmpty()) return out;
-        String[] parts = cleaned.split("\\s+");
-        for (String p : parts) {
-            String t = p.trim();
-            if (!t.isEmpty()) out.add(t);
-        }
+        for (String p : cleaned.split("\\s+")) if (!p.isEmpty()) out.add(p);
         return out;
     }
 
     private String normalize(String s) {
         if (s == null) return "";
-        return s.toLowerCase().replaceAll("[^a-z0-9\\s]", " ").replaceAll("\\s+", " ").trim();
+        return s.toLowerCase(Locale.US).replaceAll("[^a-z0-9\\s]", " ").replaceAll("\\s+", " ").trim();
     }
+
+    // ================= GENERATION / RECALL =================
 
     public synchronized String generate(String userInput) {
         String input = userInput == null ? "" : userInput.trim();
-        if (input.isEmpty()) return "Say something and I will try to answer. You can also train me in the Train tab.";
+        if (input.isEmpty()) return "Say something or teach me something new.";
 
-        // restriction check
         String restrictionHit = checkRestrictions(input);
         if (restrictionHit != null) {
-            return "I can't follow that because of a restriction you set: \"" + restrictionHit + "\".";
+            return "I can't respond to that because of a restriction you set: \"" + restrictionHit + "\".";
         }
 
-        // 1) best learned example match
+        // 1) Learned Q&A examples (user's taught answers have highest priority)
         String exampleAnswer = matchExample(input);
         if (exampleAnswer != null) return exampleAnswer;
 
-        // 2) knowledge retrieval
+        // 2) Learned knowledge facts
         String knowledgeAnswer = matchKnowledge(input);
         if (knowledgeAnswer != null) return knowledgeAnswer;
 
-        // 3) small-talk / meta patterns (only if known)
-        String meta = metaReply(input);
-        if (meta != null) return meta;
-
-        // 4) retrieve learned sentence from corpus
+        // 3) Learned free text corpus
         String corpusAnswer = matchCorpus(input);
         if (corpusAnswer != null) return corpusAnswer;
 
-        // 5) generative n-gram response seeded from input (only if topic was actually trained)
-        if (trainedSamples > 0 && hasLearnedTopic(input)) {
-            String gen = generateFromInput(input);
-            if (gen != null && !gen.trim().isEmpty()) return gen;
-        }
+        // 4) Small-talk / model identity meta replies
+        String meta = metaReply(input);
+        if (meta != null) return meta;
 
-        return "I don't know that yet. I am a local model that learns from you. Teach me this in the Train tab (add an example or knowledge).";
+        return "I haven't learned that yet (or I forgot it). Teach me with /train question => answer or /remember fact, or in the Train tab.";
+    }
+
+    /** Creative n-gram mixing from learned words (separate from exact memory recall). */
+    public synchronized String imagine(String topic) {
+        String gen = generateFromInput(topic == null ? "" : topic);
+        if (gen != null && !gen.trim().isEmpty()) return gen;
+        return "I need to learn more words about that first before I can improvise. Teach me some text first!";
     }
 
     private String checkRestrictions(String input) {
@@ -299,70 +385,103 @@ public class LocalModelEngine {
         for (String r : restrictions) {
             String rn = normalize(r);
             if (rn.isEmpty()) continue;
-            // restriction format: "no <topic>" or "never <topic>" or plain keyword
             String keyword = rn;
             if (rn.startsWith("no ")) keyword = rn.substring(3).trim();
             else if (rn.startsWith("never ")) keyword = rn.substring(6).trim();
-            else if (rn.startsWith("dont ") || rn.startsWith("don't ")) keyword = rn.replaceFirst("^dont\\s+|^don't\\s+", "").trim();
-            if (keyword.length() >= 2 && in.contains(keyword)) {
-                return r;
-            }
+            else keyword = rn.replaceFirst("^dont\\s+|^don't\\s+", "").trim();
+            if (keyword.length() >= 2 && in.contains(keyword)) return r;
         }
         return null;
     }
 
+    private Set<String> contentWords(String normalized) {
+        Set<String> s = new HashSet<String>();
+        if (normalized.isEmpty()) return s;
+        for (String w : normalized.split(" ")) {
+            if (isStopWord(w) || w.isEmpty()) continue;
+            if (w.length() >= 2 || (w.charAt(0) >= '0' && w.charAt(0) <= '9')) s.add(w);
+        }
+        return s;
+    }
+
+    private Set<String> numbersOf(String normalized) {
+        Set<String> nums = new HashSet<String>();
+        if (normalized.isEmpty()) return nums;
+        for (String w : normalized.split(" ")) {
+            if (!w.isEmpty() && w.matches("\\d+")) nums.add(w);
+        }
+        return nums;
+    }
+
     private String matchExample(String input) {
         String in = normalize(input);
-        if (in.isEmpty()) return null;
-        Set<String> inSet = new HashSet<String>(Arrays.asList(in.split(" ")));
+        if (in.isEmpty() || examples.isEmpty()) return null;
+        Set<String> inContent = contentWords(in);
+        Set<String> inAll = new HashSet<String>(Arrays.asList(in.split(" ")));
+        Set<String> inNums = numbersOf(in);
+
         double bestScore = 0;
         String best = null;
         for (String[] ex : examples) {
             String p = normalize(ex[0]);
-            String r = ex[1];
-            if (p.isEmpty()) continue;
-            double score;
-            if (in.equals(p)) score = 1.0;
-            else if (in.contains(p) || p.contains(in)) score = 0.9;
-            else score = jaccard(inSet, new HashSet<String>(Arrays.asList(p.split(" "))));
-            // small boost if input starts the same
-            if (p.length() > 0 && in.length() > 0) {
-                String[] pw = p.split(" ");
-                String[] iw = in.split(" ");
-                int commonPrefix = 0;
-                for (int i = 0; i < pw.length && i < iw.length; i++) {
-                    if (pw[i].equals(iw[i])) commonPrefix++; else break;
+            String ans = ex[1];
+            double score = 0;
+            Set<String> pNums = numbersOf(p);
+            boolean numbersConflict = !inNums.isEmpty() && !pNums.containsAll(inNums);
+            if (!p.isEmpty() && in.equals(p)) score = 2.0;
+            else if (numbersConflict) score = 0; // never confuse question 0 with question 1
+            else if (!p.isEmpty() && (in.contains(p) || p.contains(in)) && Math.min(in.length(), p.length()) >= 3) {
+                score = 1.0 + 0.4 * (Math.min(in.length(), p.length()) / (double) Math.max(in.length(), p.length()));
+            } else if (p.isEmpty()) {
+                // General examples with empty prompt: match via answer keywords
+                Set<String> ansWords = contentWords(normalize(ans));
+                Set<String> inter = new HashSet<String>(inContent);
+                inter.retainAll(ansWords);
+                if (!inter.isEmpty()) score = 0.4 * ((double) inter.size() / ansWords.size());
+            } else {
+                Set<String> pContent = contentWords(p);
+                Set<String> inter = new HashSet<String>(inContent);
+                inter.retainAll(pContent);
+                if (!inter.isEmpty()) {
+                    score = (double) inter.size() / Math.sqrt(Math.max(1, inContent.size()) * (double) Math.max(1, pContent.size()));
+                } else {
+                    // fallback for very short prompts like "hi"
+                    Set<String> pAll = new HashSet<String>(Arrays.asList(p.split(" ")));
+                    Set<String> allInter = new HashSet<String>(inAll);
+                    allInter.retainAll(pAll);
+                    if (inAll.size() <= 3 && !allInter.isEmpty()) score = 0.6 * allInter.size() / (double) pAll.size();
                 }
-                score += commonPrefix * 0.03;
             }
-            if (score > bestScore) { bestScore = score; best = r; }
+            if (score > bestScore) { bestScore = score; best = ans; }
         }
-        // threshold: need some similarity
-        if (bestScore >= 0.35) return best;
-        return null;
+        return bestScore >= 0.3 ? best : null;
     }
 
     private String matchKnowledge(String input) {
         String in = normalize(input);
         if (in.isEmpty() || knowledge.isEmpty()) return null;
-        Set<String> inSet = new HashSet<String>(Arrays.asList(in.split(" ")));
-        String best = null;
-        double bestScore = 0;
+        Set<String> inContent = contentWords(in);
+        Set<String> inNums = numbersOf(in);
+
+        String best = null, second = null;
+        double bestScore = 0, secondScore = 0;
         for (String fact : knowledge) {
             String fn = normalize(fact);
-            double score = jaccard(inSet, new HashSet<String>(Arrays.asList(fn.split(" "))));
-            // direct containment boost
-            for (String w : inSet) {
-                if (w.length() >= 4 && fn.contains(w)) score += 0.05;
+            if (!inNums.isEmpty() && !numbersOf(fn).containsAll(inNums)) continue;
+            Set<String> fContent = contentWords(fn);
+            Set<String> inter = new HashSet<String>(inContent);
+            inter.retainAll(fContent);
+            if (inter.isEmpty()) continue;
+            double score = (double) inter.size() / Math.sqrt(Math.max(1, inContent.size()) * (double) Math.max(1, fContent.size()));
+            // extra weight for matching rare long words
+            for (String w : inter) if (w.length() >= 5) score += 0.12;
+            if (score > bestScore) { secondScore = bestScore; second = best; bestScore = score; best = fact; }
+            else if (score > secondScore) { secondScore = score; second = fact; }
+        }
+        if (bestScore >= 0.22 && best != null) {
+            if (second != null && secondScore >= bestScore * 0.75 && secondScore >= 0.3 && !second.equals(best)) {
+                return best + " Also, " + Character.toLowerCase(second.charAt(0)) + second.substring(1);
             }
-            if (score > bestScore) { bestScore = score; best = fact; }
-        }
-        if (bestScore >= 0.18) {
-            return best;
-        }
-        // if user asks a question and we have knowledge, sometimes surface closest fact
-        if ((in.startsWith("what") || in.startsWith("who") || in.startsWith("where") || in.startsWith("how") || in.startsWith("when") || in.startsWith("why"))
-                && bestScore >= 0.10 && best != null) {
             return best;
         }
         return null;
@@ -371,27 +490,22 @@ public class LocalModelEngine {
     private String matchCorpus(String input) {
         String in = normalize(input);
         if (in.isEmpty() || corpus.isEmpty()) return null;
-        Set<String> inSet = new HashSet<String>(Arrays.asList(in.split(" ")));
-        // filter stopwords for matching
-        Set<String> filtered = new HashSet<String>();
-        for (String w : inSet) if (!isStopWord(w) && w.length() > 2) filtered.add(w);
-        if (filtered.isEmpty()) return null;
+        Set<String> inContent = contentWords(in);
+        if (inContent.isEmpty()) return null;
+        Set<String> inNums = numbersOf(in);
 
         String best = null;
         double bestScore = 0;
         for (String s : corpus) {
-            String sn = normalize(s);
-            Set<String> sSet = new HashSet<String>(Arrays.asList(sn.split(" ")));
-            Set<String> sFiltered = new HashSet<String>();
-            for (String w : sSet) if (!isStopWord(w) && w.length() > 2) sFiltered.add(w);
-            if (sFiltered.isEmpty()) continue;
-            Set<String> inter = new HashSet<String>(filtered);
-            inter.retainAll(sFiltered);
+            if (!inNums.isEmpty() && !numbersOf(normalize(s)).containsAll(inNums)) continue;
+            Set<String> sContent = contentWords(normalize(s));
+            Set<String> inter = new HashSet<String>(inContent);
+            inter.retainAll(sContent);
             if (inter.isEmpty()) continue;
-            double score = (double) inter.size() / (double) Math.max(1, Math.min(filtered.size(), sFiltered.size()));
+            double score = (double) inter.size() / Math.sqrt(Math.max(1, inContent.size()) * (double) Math.max(1, sContent.size()));
             if (score > bestScore) { bestScore = score; best = s; }
         }
-        if (bestScore >= 0.4 && best != null) return best;
+        if (bestScore >= 0.35 && best != null) return best;
         return null;
     }
 
@@ -402,135 +516,103 @@ public class LocalModelEngine {
                 || w.equals("is") || w.equals("a") || w.equals("an") || w.equals("in") || w.equals("on") || w.equals("it")
                 || w.equals("know") || w.equals("about") || w.equals("do") || w.equals("does") || w.equals("did")
                 || w.equals("have") || w.equals("has") || w.equals("please") || w.equals("your") || w.equals("to")
-                || w.equals("of") || w.equals("this") || w.equals("that") || w.equals("with") || w.equals("or");
+                || w.equals("of") || w.equals("this") || w.equals("that") || w.equals("with") || w.equals("or")
+                || w.equals("what's") || w.equals("s") || w.equals("which") || w.equals("are") || w.equals("hows");
     }
 
     private String metaReply(String input) {
         String in = normalize(input);
         if (in.equals("hello") || in.equals("hi") || in.equals("hey")) return "Hello. I am " + modelName + ", your local model. Teach me or ask me something.";
         if (in.contains("your name") || in.equals("who are you") || in.equals("what are you")) {
-            return "I am " + modelName + ", a local AI model running on your device. I learn only from what you teach me.";
+            return "I am " + modelName + ", a local AI model on your device. I remember everything you teach me.";
         }
-        if (in.contains("what can you do") || in.contains("help")) {
-            return "I can chat using what I have learned. Train me with examples, facts, or text in the Train tab. You can also add or remove restrictions and knowledge.";
+        if (in.contains("what do you know") || in.contains("what have you learned")) {
+            int total = getTotalMemoryCount();
+            if (total == 0) return "I haven't been taught anything yet. Teach me facts with /remember or examples with /train.";
+            StringBuilder sb = new StringBuilder("I remember " + total + " things you taught me (" + knowledge.size() + " facts, "
+                    + examples.size() + " Q&A pairs, " + corpus.size() + " text passages).");
+            if (!knowledge.isEmpty()) {
+                sb.append("\n\nA few facts I know:");
+                for (int i = 0; i < Math.min(5, knowledge.size()); i++) sb.append("\n• ").append(knowledge.get(i));
+            }
+            return sb.toString();
         }
-        if (in.contains("how do i train") || in.contains("how to train")) {
-            return "Open Train: add a prompt/response example, add knowledge facts, or paste text for me to learn. I save everything on your device.";
+        if (in.contains("what can you do") || in.equals("help")) {
+            return "I am " + modelName + ". I remember everything you teach me. Use /train prompt => answer, /remember fact, /forget to choose what to unlearn, or open Train and Create Studio.";
         }
         return null;
     }
 
-    private double jaccard(Set<String> a, Set<String> b) {
-        if (a.isEmpty() || b.isEmpty()) return 0;
-        Set<String> inter = new HashSet<String>(a);
-        inter.retainAll(b);
-        Set<String> union = new HashSet<String>(a);
-        union.addAll(b);
-        if (union.isEmpty()) return 0;
-        return (double) inter.size() / (double) union.size();
-    }
-
     private boolean hasLearnedTopic(String input) {
-        String in = normalize(input);
-        if (in.isEmpty()) return false;
-        for (String w : in.split(" ")) {
-            if (w.length() < 3 || isStopWord(w)) continue;
-            for (String s : corpus) if (normalize(s).contains(w)) return true;
-            for (String[] ex : examples) if (normalize(ex[0] + " " + ex[1]).contains(w)) return true;
-            for (String k : knowledge) if (normalize(k).contains(w)) return true;
+        Set<String> words = contentWords(normalize(input));
+        if (words.isEmpty()) return false;
+        Set<String> corpusWords = new HashSet<String>();
+        for (String s : corpus) corpusWords.addAll(contentWords(normalize(s)));
+        for (String s : knowledge) corpusWords.addAll(contentWords(normalize(s)));
+        for (String[] ex : examples) {
+            corpusWords.addAll(contentWords(normalize(ex[0])));
+            corpusWords.addAll(contentWords(normalize(ex[1])));
         }
-        return false;
+        corpusWords.retainAll(words);
+        return corpusWords.size() >= 2;
     }
 
     private String generateFromInput(String input) {
         List<String> inTokens = tokenize(input);
         if (inTokens.isEmpty()) return null;
-        // seed with last 1-2 tokens of input, or <s>
-        String seed1 = inTokens.get(Math.max(0, inTokens.size() - 1)).toLowerCase();
-        String seed2 = inTokens.size() >= 2 ? inTokens.get(inTokens.size() - 2).toLowerCase() + " " + seed1 : "<s> " + seed1;
+        String seed1 = inTokens.get(inTokens.size() - 1).toLowerCase(Locale.US);
 
         List<String> out = new ArrayList<String>();
-        // sometimes echo a relevant learned word to stay on topic
-        String topic = pickKnownTopicWord(inTokens);
-        if (topic != null && !topic.equals("<s>") && !topic.equals("</s>")) out.add(topic);
 
-        String context2 = seed2;
         String context1 = seed1;
-        for (int i = 0; i < MAX_GEN_TOKENS; i++) {
+        String context2 = "<s> " + seed1;
+        for (int i = 0; i < 40; i++) {
             String next = pickNext(context2, context1);
-            if (next == null) break;
-            if ("</s>".equals(next)) break;
+            if (next == null || "</s>".equals(next)) break;
             if ("<s>".equals(next)) continue;
             out.add(next);
-            // update contexts
-            String last1 = next.toLowerCase();
-            String last2 = (context1 + " " + last1).trim();
-            // keep context2 as last two words
-            String[] parts = last2.split("\\s+");
-            if (parts.length >= 2) {
-                context2 = parts[parts.length - 2] + " " + parts[parts.length - 1];
-            } else {
-                context2 = "<s> " + last1;
-            }
+            String last1 = next.toLowerCase(Locale.US);
+            context2 = context1 + " " + last1;
             context1 = last1;
-            // stop at sentence end if we have enough
-            if (out.size() >= 8 && (next.endsWith(".") || next.endsWith("!") || next.endsWith("?"))) break;
+            if (out.size() >= 6 && (next.endsWith(".") || next.endsWith("!") || next.endsWith("?"))) break;
         }
 
         if (out.isEmpty()) return null;
-        // clean up
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < out.size(); i++) {
-            String w = out.get(i);
-            if (w == null || w.isEmpty()) continue;
-            if (sb.length() > 0) sb.append(" ");
-            sb.append(w);
-        }
+        for (String w : out) { if (sb.length() > 0) sb.append(" "); sb.append(w); }
         String result = sb.toString().trim();
         if (result.isEmpty()) return null;
-        // make it a bit presentable
-        result = Character.toUpperCase(result.charAt(0)) + (result.length() > 1 ? result.substring(1) : "");
+        result = Character.toUpperCase(result.charAt(0)) + result.substring(1);
         if (!result.endsWith(".") && !result.endsWith("!") && !result.endsWith("?")) result += ".";
-        // avoid parroting input exactly
-        if (normalize(result).equals(normalize(input))) return null;
-        // filter out low-signal stopword chains
+
         String[] words = result.split("\\s+");
-        int contentWords = 0;
-        for (String w : words) {
-            String clean = normalize(w);
-            if (!clean.isEmpty() && !isStopWord(clean)) contentWords++;
-        }
-        if (words.length < 4 || contentWords < 2) return null;
-        if (isStopWord(normalize(words[0]))) return null;
+        int contentCount = 0;
+        for (String w : words) { String c = normalize(w); if (!c.isEmpty() && !isStopWord(c)) contentCount++; }
+        if (words.length < 3 || contentCount < 2) return null;
         return result;
     }
 
-    private String pickKnownTopicWord(List<String> inTokens) {
-        // prefer a word from input that exists in vocab and is not too common
-        for (int i = inTokens.size() - 1; i >= 0; i--) {
-            String w = inTokens.get(i).toLowerCase().replaceAll("[^a-z0-9]", "");
-            if (w.length() >= 4 && vocab.contains(w) && !isCommon(w)) return w;
+    private String pickNext(String context2, String context1) {
+        Map<String, Integer> dist = transitions.get(context2.toLowerCase(Locale.US));
+        if (dist == null || dist.isEmpty()) dist = transitions.get(context1.toLowerCase(Locale.US));
+        if (dist == null || dist.isEmpty()) dist = transitions.get("<s>");
+        if (dist == null || dist.isEmpty()) return null;
+        int total = 0;
+        for (Integer v : dist.values()) total += v;
+        int r = RNG.nextInt(Math.max(1, total));
+        for (Map.Entry<String, Integer> e : dist.entrySet()) {
+            r -= e.getValue();
+            if (r < 0) return e.getKey();
         }
         return null;
     }
 
-    private boolean isCommon(String w) {
-        return w.equals("what") || w.equals("when") || w.equals("where") || w.equals("which") || w.equals("have")
-                || w.equals("this") || w.equals("that") || w.equals("with") || w.equals("your") || w.equals("about")
-                || w.equals("just") || w.equals("tell") || w.equals("please") || w.equals("know");
-    }
-
-    private String pickNext(String context2, String context1) {
-        // try bigram context (2 words), then unigram, then <s>
-        List<String> options = transitions.get(context2.toLowerCase());
-        if (options == null || options.isEmpty()) options = transitions.get(context1.toLowerCase());
-        if (options == null || options.isEmpty()) options = transitions.get("<s>");
-        if (options == null || options.isEmpty()) return null;
-        return options.get(RNG.nextInt(options.size()));
-    }
+    // ================= PERSISTENCE =================
 
     public synchronized void save() {
         try {
+            File dir = modelDir();
+            // Main metadata + knowledge + examples + restrictions (NO CAPS — remembers everything)
             JSONObject root = new JSONObject();
             root.put("modelName", modelName);
             root.put("modelId", modelId);
@@ -546,110 +628,99 @@ public class LocalModelEngine {
             root.put("restrictions", rs);
 
             JSONArray ex = new JSONArray();
-            int start = Math.max(0, examples.size() - 500); // cap stored examples
-            for (int i = start; i < examples.size(); i++) {
+            for (String[] p : examples) {
                 JSONArray pair = new JSONArray();
-                pair.put(examples.get(i)[0]);
-                pair.put(examples.get(i)[1]);
+                pair.put(p[0]); pair.put(p[1]);
                 ex.put(pair);
             }
             root.put("examples", ex);
 
-            // store transitions compactly as object of key -> string (space-joined tokens, capped)
-            JSONObject tr = new JSONObject();
-            int count = 0;
-            for (Map.Entry<String, List<String>> e : transitions.entrySet()) {
-                List<String> v = e.getValue();
-                if (v == null || v.isEmpty()) continue;
-                // store as joined with \u0001 separator (safe)
-                StringBuilder sb = new StringBuilder();
-                int lim = Math.min(v.size(), 60);
-                for (int i = 0; i < lim; i++) {
-                    if (i > 0) sb.append('\u0001');
-                    sb.append(v.get(i));
-                }
-                tr.put(e.getKey(), sb.toString());
-                count++;
-                if (count > 4000) break; // cap size
-            }
-            root.put("transitions", tr);
-
-            JSONArray vc = new JSONArray();
-            int vcount = 0;
-            for (String v : vocab) { vc.put(v); vcount++; if (vcount > 4000) break; }
-            root.put("vocab", vc);
-
-            JSONArray co = new JSONArray();
-            int cstart = Math.max(0, corpus.size() - 2000);
-            for (int i = cstart; i < corpus.size(); i++) co.put(corpus.get(i));
-            root.put("corpus", co);
-
-            File f = stateFile();
-            File tmp = new File(f.getParentFile(), "state.tmp");
+            File tmp = new File(dir, "state.tmp");
             FileOutputStream fos = new FileOutputStream(tmp);
             fos.write(root.toString().getBytes("UTF-8"));
             fos.flush();
             fos.close();
-            if (f.exists()) f.delete();
+            File f = stateFile();
+            if (f.exists() && !f.delete()) {}
             tmp.renameTo(f);
-        } catch (Exception e) {
-            // ignore save errors; model still works in memory
+
+            // Free text corpus stored line-by-line for fast, unlimited storage
+            File ctmp = new File(dir, "corpus.tmp");
+            BufferedWriter bw = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(ctmp), "UTF-8"));
+            for (String c : corpus) {
+                bw.write(c.replace("\n", " ").replace("\r", " "));
+                bw.newLine();
+            }
+            bw.close();
+            File cf = corpusFile();
+            if (cf.exists()) cf.delete();
+            ctmp.renameTo(cf);
+        } catch (Exception ignored) {
         }
     }
 
     public synchronized final void load() {
+        knowledge.clear();
+        examples.clear();
+        corpus.clear();
+        restrictions.clear();
         try {
+            File dir = modelDir();
             File f = stateFile();
-            if (!f.exists()) return;
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            FileInputStream fis = new FileInputStream(f);
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = fis.read(buf)) != -1) baos.write(buf, 0, n);
-            fis.close();
-            JSONObject root = new JSONObject(new String(baos.toByteArray(), "UTF-8"));
-            modelName = root.optString("modelName", modelName);
-            trainedSamples = root.optInt("trainedSamples", 0);
-            lastTrained = root.optLong("lastTrained", 0);
+            if (f.exists()) {
+                JSONObject root = new JSONObject(readFileText(f));
+                modelName = root.optString("modelName", modelName);
+                trainedSamples = root.optInt("trainedSamples", 0);
+                lastTrained = root.optLong("lastTrained", 0);
 
-            knowledge.clear();
-            JSONArray kb = root.optJSONArray("knowledge");
-            if (kb != null) for (int i = 0; i < kb.length(); i++) knowledge.add(kb.optString(i));
+                JSONArray kb = root.optJSONArray("knowledge");
+                if (kb != null) for (int i = 0; i < kb.length(); i++) { String s = kb.optString(i); if (!s.isEmpty()) knowledge.add(s); }
 
-            restrictions.clear();
-            JSONArray rs = root.optJSONArray("restrictions");
-            if (rs != null) for (int i = 0; i < rs.length(); i++) restrictions.add(rs.optString(i));
+                JSONArray rs = root.optJSONArray("restrictions");
+                if (rs != null) for (int i = 0; i < rs.length(); i++) { String s = rs.optString(i); if (!s.isEmpty()) restrictions.add(s); }
 
-            examples.clear();
-            JSONArray ex = root.optJSONArray("examples");
-            if (ex != null) for (int i = 0; i < ex.length(); i++) {
-                JSONArray pair = ex.optJSONArray(i);
-                if (pair != null && pair.length() >= 2) examples.add(new String[]{pair.optString(0), pair.optString(1)});
-            }
+                JSONArray ex = root.optJSONArray("examples");
+                if (ex != null) for (int i = 0; i < ex.length(); i++) {
+                    JSONArray pair = ex.optJSONArray(i);
+                    if (pair != null && pair.length() >= 2) examples.add(new String[]{pair.optString(0), pair.optString(1)});
+                }
 
-            transitions.clear();
-            JSONObject tr = root.optJSONObject("transitions");
-            if (tr != null) {
-                Iterator<String> keys = tr.keys();
-                while (keys.hasNext()) {
-                    String k = keys.next();
-                    String v = tr.optString(k, "");
-                    if (v.isEmpty()) continue;
-                    String[] parts = v.split("\u0001");
-                    List<String> list = new ArrayList<String>(Arrays.asList(parts));
-                    transitions.put(k, list);
+                // Backward compatibility with v1.x corpus stored inside state.json
+                File cf = corpusFile();
+                if (!cf.exists()) {
+                    JSONArray co = root.optJSONArray("corpus");
+                    if (co != null) {
+                        for (int i = 0; i < co.length(); i++) {
+                            String s = co.optString(i).trim();
+                            // avoid migrating seed sentences into user memory
+                            boolean isSeed = false;
+                            for (String seed : SEED_SENTENCES) if (seed.equals(s)) isSeed = true;
+                            if (!isSeed && !s.isEmpty() && !corpus.contains(s)) corpus.add(s);
+                        }
+                    }
                 }
             }
-
-            vocab.clear();
-            JSONArray vc = root.optJSONArray("vocab");
-            if (vc != null) for (int i = 0; i < vc.length(); i++) vocab.add(vc.optString(i));
-
-            corpus.clear();
-            JSONArray co = root.optJSONArray("corpus");
-            if (co != null) for (int i = 0; i < co.length(); i++) corpus.add(co.optString(i));
-        } catch (Exception e) {
-            // start fresh if corrupt
+            File cf = corpusFile();
+            if (cf.exists()) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(cf), "UTF-8"));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String t = line.trim();
+                    if (!t.isEmpty() && !corpus.contains(t)) corpus.add(t);
+                }
+                br.close();
+            }
+            save();
+        } catch (Exception ignored) {
         }
+    }
+
+    private static String readFileText(File f) throws Exception {
+        BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        char[] buf = new char[8192]; int n;
+        while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+        br.close();
+        return sb.toString();
     }
 }

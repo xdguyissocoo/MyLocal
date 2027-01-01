@@ -321,7 +321,7 @@ public class MainActivity extends Activity {
         messageContainer.removeAllViews();
         if (chat.messages.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("This is " + engine.getModelName() + ", your own local model.\nIt starts with only basic English and learns from you.\n\n• Teach: /train question => answer\n• Add fact: /remember fact\n• Add restriction: /restrict no <topic>\n• Or tap Train for the full trainer.");
+            empty.setText("This is " + engine.getModelName() + ", your own local model.\nI remember everything you teach me.\n\n• Teach: /train question => answer\n• Add fact: /remember fact\n• Select what to forget: /forget\n• Forget matching text: /forget <words>\n• Or tap Train for the full trainer.");
             empty.setTextColor(Color.parseColor("#8AA39B"));
             empty.setTextSize(14);
             empty.setGravity(Gravity.CENTER);
@@ -425,18 +425,28 @@ public class MainActivity extends Activity {
     private void showMessageActions(final int idx) {
         if (idx < 0 || idx >= chat.messages.size()) return;
         final Store.Message m = chat.messages.get(idx);
-        final String[] opts = ("ai".equals(m.role) ? new String[]{"Teach correct answer for this reply", "Save as knowledge", "Delete message"}
-                : new String[]{"Save as knowledge", "Train as example", "Delete message"});
+        final String[] opts = ("ai".equals(m.role) ? new String[]{"Teach correct answer for this reply", "Save as knowledge", "Forget matching memory", "Delete message"}
+                : new String[]{"Save as knowledge", "Train as example", "Forget matching memory", "Delete message"});
         new AlertDialog.Builder(this).setTitle("Message").setItems(opts, new android.content.DialogInterface.OnClickListener() {
             public void onClick(android.content.DialogInterface d, int which) {
                 if ("ai".equals(m.role)) {
                     if (which == 0) promptTeachCorrection(idx);
                     else if (which == 1) { engine.addKnowledge(m.text); refreshAll(); toast("Saved to knowledge"); }
-                    else { chat.messages.remove(idx); store.saveChat(chat); refreshAll(); }
+                    else if (which == 2) {
+                        String clean = m.text.length() > 40 ? m.text.substring(0, 40) : m.text;
+                        int n = engine.forgetMatching(clean);
+                        toast("Forgot " + n + " matching memory item(s)");
+                        refreshAll();
+                    } else { chat.messages.remove(idx); store.saveChat(chat); refreshAll(); }
                 } else {
                     if (which == 0) { engine.addKnowledge(m.text); refreshAll(); toast("Saved to knowledge"); }
                     else if (which == 1) promptTeachCorrection(idx);
-                    else { chat.messages.remove(idx); store.saveChat(chat); refreshAll(); }
+                    else if (which == 2) {
+                        String clean = m.text.length() > 40 ? m.text.substring(0, 40) : m.text;
+                        int n = engine.forgetMatching(clean);
+                        toast("Forgot " + n + " matching memory item(s)");
+                        refreshAll();
+                    } else { chat.messages.remove(idx); store.saveChat(chat); refreshAll(); }
                 }
             }
         }).setNegativeButton("Cancel", null).show();
@@ -508,25 +518,50 @@ public class MainActivity extends Activity {
     }
 
     private String handleCommand(String cmdLine) {
-        String lower = cmdLine.toLowerCase(Locale.US);
-        if (lower.startsWith("/train ")) {
+        String lower = cmdLine.toLowerCase(Locale.US).trim();
+        if (lower.equals("/forget")) {
+            showForgetPickerDialog();
+            return "Opened memory picker — check what you want me to forget.";
+        } else if (lower.startsWith("/forget ")) {
+            String arg = cmdLine.substring(8).trim();
+            if (arg.equalsIgnoreCase("all")) {
+                showConfirmForgetAll();
+                return "Confirm to erase all learned memory.";
+            }
+            try {
+                int n = Integer.parseInt(arg);
+                if (engine.removeKnowledge(n - 1)) {
+                    return "Forgot knowledge #" + n + ". I no longer remember it.";
+                }
+                return "No knowledge item #" + n + ". Use /knowledge to see numbers, or type /forget to pick items.";
+            } catch (NumberFormatException e) {
+                int count = engine.forgetMatching(arg);
+                if (count > 0) return "Forgot " + count + " item(s) matching \"" + arg + "\". Everything matching that is permanently unlearned.";
+                return "I don't remember anything matching \"" + arg + "\". Type /forget to browse and select from my memory.";
+            }
+        } else if (lower.equals("/train")) {
+            showQuickTrainDialog();
+            return "Opened quick train dialog.";
+        } else if (lower.startsWith("/train ")) {
             String body = cmdLine.substring(7).trim();
             String[] pair = body.split("=>");
             if (pair.length >= 2) {
                 engine.trainExample(pair[0].trim(), pair[1].trim());
-                return "Trained new example. Samples: " + engine.getTrainedSamples();
+                return "Learned and saved permanently. Total items in memory: " + engine.getTotalMemoryCount();
             }
-            // Q: ... A: ...
             if (lower.startsWith("/train q:") && lower.contains(" a:")) {
                 int aIdx = lower.indexOf(" a:");
                 engine.trainExample(body.substring(2, aIdx).trim(), body.substring(aIdx + 3).trim());
-                return "Trained new example. Samples: " + engine.getTrainedSamples();
+                return "Learned and saved permanently. Total items in memory: " + engine.getTotalMemoryCount();
             }
-            return "Usage: /train prompt => correct response";
+            return "Usage: /train prompt => correct response (or just /train to open the dialog)";
+        } else if (lower.equals("/remember") || lower.equals("/knowledge add")) {
+            showQuickRememberDialog();
+            return "Opened add-knowledge dialog.";
         } else if (lower.startsWith("/remember ") || lower.startsWith("/knowledge ")) {
             String fact = cmdLine.substring(cmdLine.indexOf(" ") + 1).trim();
             engine.addKnowledge(fact);
-            return "Added to knowledge: \"" + fact + "\"";
+            return "Saved to permanent knowledge: \"" + fact + "\" (I will remember this until you forget it).";
         } else if (lower.startsWith("/restrict ")) {
             String r = cmdLine.substring(10).trim();
             engine.addRestriction(r);
@@ -546,27 +581,105 @@ public class MainActivity extends Activity {
             } catch (Exception e) { return "Usage: /unrestrict <number>"; }
         } else if (lower.equals("/knowledge")) {
             List<String> k = engine.getKnowledge();
-            if (k.isEmpty()) return "Knowledge base is empty. Add with /remember <fact> or Train tab.";
+            if (k.isEmpty()) return "Knowledge is empty. Add with /remember <fact> or Train tab.";
             StringBuilder sb = new StringBuilder("Knowledge (" + k.size() + "):\n");
-            int lim = Math.min(k.size(), 50);
-            for (int i = 0; i < lim; i++) sb.append(i + 1).append(". ").append(k.get(i)).append("\n");
-            sb.append("\nRemove with /forget <number>");
-            return sb.toString().trim();
-        } else if (lower.startsWith("/forget ")) {
-            try {
-                int n = Integer.parseInt(cmdLine.substring(8).trim());
-                return engine.removeKnowledge(n - 1) ? "Removed knowledge #" + n : "Invalid number";
-            } catch (Exception e) { return "Usage: /forget <number>"; }
+            for (int i = 0; i < k.size(); i++) sb.append(i + 1).append(". ").append(k.get(i)).append("\n");
+            sb.append("\nForget by number: /forget <number>\nOr type /forget to select items, or /forget <words> to forget matching items.");
+            return sb.toString();
         } else if (lower.startsWith("/name ")) {
             String newName = cmdLine.substring(6).trim();
             if (newName.isEmpty()) return "Usage: /name NewModelName";
             engine.setModelName(newName);
             store.renameModel(engine.getModelId(), newName);
             return "Renamed model to " + newName;
+        } else if (lower.startsWith("/imagine ")) {
+            return engine.imagine(cmdLine.substring(9).trim());
+        } else if (lower.equals("/memory")) {
+            return "I am remembering " + engine.getTotalMemoryCount() + " items you taught me (" + engine.getKnowledgeCount()
+                    + " facts, " + engine.getExampleCount() + " Q&A examples, " + engine.getTextMemoryCount()
+                    + " learned text passages). I keep everything until you forget it.";
         } else if (lower.equals("/help")) {
-            return "Commands:\n/train prompt => answer\n/remember fact\n/knowledge\n/forget #\n/restrict rule\n/restrictions\n/unrestrict #\n/name NewName\n\nOr use Train tab and AI Settings.";
+            return "Commands:\n"
+                    + "/train prompt => answer   (or just /train)\n"
+                    + "/remember fact   (or just /remember)\n"
+                    + "/knowledge   - list facts\n"
+                    + "/memory   - how much I remember\n"
+                    + "/forget   - select items to forget\n"
+                    + "/forget <words>   - forget anything matching\n"
+                    + "/forget <number>   - forget knowledge #number\n"
+                    + "/forget all   - erase all learned memory\n"
+                    + "/restrict rule   - add restriction\n"
+                    + "/restrictions / /unrestrict #\n"
+                    + "/name NewName\n"
+                    + "/imagine <topic>   - creative mix of learned words";
         }
         return "Unknown command. Type /help for commands.";
+    }
+
+    private void showForgetPickerDialog() {
+        MemoryPickerDialog.show(this, engine, engine.getModelName(), new MemoryPickerDialog.Callback() {
+            public void onMemoryChanged(String summary) {
+                chat.messages.add(new Store.Message("ai", summary, null, null, System.currentTimeMillis()));
+                chat.updated = System.currentTimeMillis();
+                store.saveChat(chat);
+                refreshAll();
+            }
+        });
+    }
+
+    private void showConfirmForgetAll() {
+        new AlertDialog.Builder(this)
+            .setTitle("Forget ALL learned memory?")
+            .setMessage(engine.getModelName() + " will permanently forget all " + engine.getTotalMemoryCount()
+                    + " learned facts, examples, and text passages (like a factory reset of knowledge). Restrictions stay.")
+            .setPositiveButton("Forget everything", new android.content.DialogInterface.OnClickListener() {
+                public void onClick(android.content.DialogInterface d, int w) {
+                    int total = engine.getTotalMemoryCount();
+                    List<String> allTokens = new ArrayList<String>();
+                    for (LocalModelEngine.MemoryEntry m : engine.listMemory()) allTokens.add(m.token);
+                    engine.forgetByTokens(allTokens);
+                    chat.messages.add(new Store.Message("ai", "I forgot all " + total + " learned items. My memory is now blank (minimal English only).", null, null, System.currentTimeMillis()));
+                    store.saveChat(chat);
+                    refreshAll();
+                }
+            })
+            .setNegativeButton("Cancel", null).show();
+    }
+
+    private void showQuickTrainDialog() {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(18), dp(8), dp(18), dp(8));
+        final EditText q = new EditText(this);
+        q.setHint("Prompt / question");
+        final EditText a = new EditText(this);
+        a.setHint("What I should answer");
+        wrap.addView(q); wrap.addView(a);
+        new AlertDialog.Builder(this).setTitle("Train " + engine.getModelName()).setView(wrap)
+            .setPositiveButton("Train", new android.content.DialogInterface.OnClickListener() {
+                public void onClick(android.content.DialogInterface d, int w) {
+                    String ans = a.getText().toString().trim();
+                    if (ans.isEmpty()) { toast("Answer cannot be empty"); return; }
+                    engine.trainExample(q.getText().toString(), ans);
+                    refreshAll();
+                    toast("Saved to permanent memory!");
+                }
+            }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void showQuickRememberDialog() {
+        final EditText f = new EditText(this);
+        f.setHint("Fact to remember forever");
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setPadding(dp(18), dp(8), dp(18), dp(8));
+        wrap.addView(f);
+        new AlertDialog.Builder(this).setTitle("Remember fact").setView(wrap)
+            .setPositiveButton("Save", new android.content.DialogInterface.OnClickListener() {
+                public void onClick(android.content.DialogInterface d, int w) {
+                    String s = f.getText().toString().trim();
+                    if (!s.isEmpty()) { engine.addKnowledge(s); refreshAll(); toast("Saved!"); }
+                }
+            }).setNegativeButton("Cancel", null).show();
     }
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }

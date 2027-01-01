@@ -14,6 +14,13 @@ A native Android app for running and training your **own** local AI model entire
   - **Knowledge facts** (add/remove facts anytime so it remembers or unlearns them)
   - **Free text & imported `.txt` files** (learns vocabulary, sentence retrieval, and n-gram word transitions)
 - Persists all learned state per model in internal storage (`files/models/<id>/state.json`).
+- **Unlimited permanent memory** — remembers *everything* you teach (facts, Q&A examples, free text) with no caps or expiry, persisted across restarts.
+- **True forgetting** — removing an item deletes it from facts, examples, corpus, **and rebuilds the model's n-gram weights** so nothing of it remains.
+  - `/forget` opens a searchable checklist picker to select exactly what the model forgets.
+  - `/forget <words>` forgets all learned items matching those words.
+  - `/forget <number>` forgets fact `#number` (from `/knowledge`).
+  - `/forget all` wipes learned memory (with confirmation).
+  - Train tab also includes a **Memory** browser where you can search and forget individual items.
 - **Name, create, switch, and delete models** — each model is its own separate brain.
 - **Restrictions** — add/remove custom restrictions, one-tap presets, or "Remove All Restrictions". Manage in **AI Settings**, the quick bar, or `/restrict` commands.
 
@@ -47,7 +54,13 @@ A native Android app for running and training your **own** local AI model entire
 | --- | --- |
 | `/train prompt => answer` | Teach a question/response pair |
 | `/remember <fact>` | Add a fact to knowledge |
-| `/knowledge` / `/forget <n>` | List or remove knowledge facts |
+| `/knowledge` | List all knowledge facts |
+| `/forget` | Open checklist to select what to forget |
+| `/forget <words>` | Forget all items matching text |
+| `/forget <n>` | Forget knowledge fact #n |
+| `/forget all` | Erase all learned memory |
+| `/memory` | Show memory summary |
+| `/imagine <topic>` | Improvise creatively from learned words |
 | `/restrict <rule>` | Add a restriction |
 | `/restrictions` / `/unrestrict <n>` | List or remove restrictions |
 | `/name <new name>` | Rename the current model |
