@@ -1,0 +1,837 @@
+package com.mylocal.ai;
+
+import com.mylocal.ui.Ui;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.MediaStore;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.*;
+
+import java.io.*;
+import java.text.SimpleDateFormat;
+import java.util.*;
+
+public class MainActivity extends Activity {
+    private Store store;
+    private LocalModelEngine engine;
+    private Store.Chat chat;
+
+    private LinearLayout messageContainer;
+    private ScrollView scrollView;
+    private EditText input;
+    private TextView modelButton;
+    private TextView subtitle;
+    private LinearLayout attachPreview;
+    private LinearLayout restrictionsBar;
+
+    private String pendingAttachmentPath = null;
+    private String pendingAttachmentType = null;
+    private Uri pendingCameraUri = null;
+    private File pendingCameraFile = null;
+
+    private static final int REQ_PICK_IMAGE = 101;
+    private static final int REQ_PICK_VIDEO = 102;
+    private static final int REQ_PICK_FILE = 103;
+    private static final int REQ_CAMERA_PHOTO = 104;
+    private static final int REQ_CAMERA_VIDEO = 105;
+
+    private final int BG = Color.parseColor("#0F1413");
+    private final int PANEL = Color.parseColor("#161D1C");
+    private final int GREEN = Color.parseColor("#3DDC97");
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Window w = getWindow();
+        w.setStatusBarColor(BG);
+        w.setNavigationBarColor(BG);
+
+        store = new Store(this);
+        loadOrCreateState();
+        buildUi();
+        refreshAll();
+        handleIncomingAttach(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingAttach(intent);
+    }
+
+    private void handleIncomingAttach(Intent intent) {
+        if (intent == null) return;
+        String ap = intent.getStringExtra("attachPath");
+        String at = intent.getStringExtra("attachType");
+        if (ap != null && new File(ap).exists()) {
+            pendingAttachmentPath = ap;
+            pendingAttachmentType = (at == null || at.isEmpty()) ? "file" : at;
+            renderAttachPreview();
+            intent.removeExtra("attachPath");
+        }
+    }
+
+    private void loadOrCreateState() {
+        String modelId = store.getActiveModelId();
+        List<Store.ModelInfo> models = store.listModels();
+        boolean found = false;
+        for (Store.ModelInfo m : models) if (m.id.equals(modelId)) found = true;
+        if (!found) { modelId = models.get(0).id; }
+
+        String chatId = store.getActiveChatId();
+        if (!TextUtils.isEmpty(chatId)) chat = store.loadChat(chatId);
+        if (chat == null || !chat.modelId.equals(modelId)) {
+            List<Store.Chat> existing = store.listChats(modelId);
+            if (!existing.isEmpty()) chat = store.loadChat(existing.get(0).id);
+            else chat = store.newChat(modelId);
+        }
+        store.setActive(modelId, chat.id);
+        engine = new LocalModelEngine(this, modelId);
+        store.setActiveModelId(modelId);
+    }
+
+    private TextView smallBtn(String text) {
+        TextView t = Ui.button(this, text, Color.parseColor("#24302E"), Color.parseColor("#E8F2EE"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        t.setLayoutParams(lp);
+        t.setTextSize(13);
+        t.setPadding(dp(10), dp(7), dp(10), dp(7));
+        return t;
+    }
+
+    private void buildUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+
+        // Top bar
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.VERTICAL);
+        top.setBackgroundColor(PANEL);
+        top.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setGravity(Gravity.CENTER_VERTICAL);
+
+        modelButton = new TextView(this);
+        modelButton.setTextColor(Color.WHITE);
+        modelButton.setTextSize(18);
+        modelButton.setTypeface(null, 1);
+        modelButton.setSingleLine(true);
+        modelButton.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams mblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        modelButton.setLayoutParams(mblp);
+        modelButton.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showModelSwitcher(); } });
+        row1.addView(modelButton);
+
+        TextView histBtn = smallBtn("History");
+        histBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            startActivity(new Intent(MainActivity.this, HistoryActivity.class));
+        }});
+        row1.addView(histBtn);
+
+        TextView termBtn = smallBtn("Terminal");
+        termBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            startActivity(new Intent(MainActivity.this, TerminalActivity.class));
+        }});
+        row1.addView(termBtn);
+        top.addView(row1);
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        r2lp.setMargins(0, dp(8), 0, 0);
+        row2.setLayoutParams(r2lp);
+
+        TextView trainBtn = Ui.button(this, "Train", GREEN, Color.BLACK);
+        trainBtn.setTextSize(13);
+        trainBtn.setTypeface(null, 1);
+        LinearLayout.LayoutParams tblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        tblp.setMargins(0, 0, dp(4), 0);
+        trainBtn.setLayoutParams(tblp);
+        trainBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            Intent i = new Intent(MainActivity.this, TrainActivity.class);
+            i.putExtra("modelId", engine.getModelId());
+            i.putExtra("modelName", engine.getModelName());
+            startActivity(i);
+        }});
+        row2.addView(trainBtn);
+
+        TextView createBtn = smallBtn("Create");
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.setMargins(dp(4), 0, dp(4), 0);
+        createBtn.setLayoutParams(clp);
+        createBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            Intent i = new Intent(MainActivity.this, com.mylocal.create.CreatorActivity.class);
+            i.putExtra("modelId", engine.getModelId());
+            startActivity(i);
+        }});
+        row2.addView(createBtn);
+
+        TextView modelBtn = smallBtn("AI Settings");
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        mlp.setMargins(dp(4), 0, dp(4), 0);
+        modelBtn.setLayoutParams(mlp);
+        modelBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            Intent i = new Intent(MainActivity.this, ModelActivity.class);
+            i.putExtra("modelId", engine.getModelId());
+            i.putExtra("modelName", engine.getModelName());
+            startActivity(i);
+        }});
+        row2.addView(modelBtn);
+
+        TextView newBtn = smallBtn("+ New");
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.setMargins(dp(4), 0, 0, 0);
+        newBtn.setLayoutParams(nlp);
+        newBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            chat = store.newChat(engine.getModelId());
+            store.setActive(engine.getModelId(), chat.id);
+            pendingAttachmentPath = null; pendingAttachmentType = null;
+            refreshAll();
+        }});
+        row2.addView(newBtn);
+        top.addView(row2);
+
+        subtitle = new TextView(this);
+        subtitle.setTextSize(11);
+        subtitle.setTextColor(Color.parseColor("#8AA39B"));
+        subtitle.setPadding(0, dp(6), 0, 0);
+        top.addView(subtitle);
+
+        root.addView(top);
+
+        // restrictions quick bar
+        restrictionsBar = new LinearLayout(this);
+        restrictionsBar.setOrientation(LinearLayout.HORIZONTAL);
+        restrictionsBar.setBackgroundColor(Color.parseColor("#121817"));
+        restrictionsBar.setPadding(dp(10), dp(4), dp(10), dp(4));
+        root.addView(restrictionsBar);
+
+        scrollView = new ScrollView(this);
+        messageContainer = new LinearLayout(this);
+        messageContainer.setOrientation(LinearLayout.VERTICAL);
+        messageContainer.setPadding(dp(10), dp(10), dp(10), dp(10));
+        scrollView.addView(messageContainer);
+        LinearLayout.LayoutParams svlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
+        scrollView.setLayoutParams(svlp);
+        root.addView(scrollView);
+
+        // attachment preview
+        attachPreview = new LinearLayout(this);
+        attachPreview.setOrientation(LinearLayout.VERTICAL);
+        attachPreview.setPadding(dp(10), dp(4), dp(10), 0);
+        root.addView(attachPreview);
+
+        // bottom input bar
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER_VERTICAL);
+        bottom.setPadding(dp(8), dp(8), dp(8), dp(10));
+        bottom.setBackgroundColor(PANEL);
+
+        TextView attachBtn = Ui.button(this, "+", Color.parseColor("#24302E"), GREEN);
+        attachBtn.setTextSize(22);
+        attachBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { showAttachMenu(); }});
+        LinearLayout.LayoutParams ablp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        ablp.setMargins(0, 0, dp(8), 0);
+        attachBtn.setLayoutParams(ablp);
+        bottom.addView(attachBtn);
+
+        input = new EditText(this);
+        input.setHint("Message or teach " + engine.getModelName() + "…");
+        input.setHintTextColor(Color.parseColor("#6E8780"));
+        input.setTextColor(Color.WHITE);
+        input.setBackgroundResource(R.drawable.bg_input);
+        input.setPadding(dp(14), dp(10), dp(14), dp(10));
+        input.setMinLines(1);
+        input.setMaxLines(4);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        ilp.setMargins(0, 0, dp(8), 0);
+        input.setLayoutParams(ilp);
+        bottom.addView(input);
+
+        TextView sendBtn = Ui.button(this, "Send", GREEN, Color.BLACK);
+        sendBtn.setTextSize(14);
+        sendBtn.setTypeface(null, 1);
+        sendBtn.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { sendMessage(); }});
+        bottom.addView(sendBtn);
+
+        root.addView(bottom);
+        setContentView(root);
+    }
+
+    private int dp(int v) { return Ui.dp(this, v); }
+
+    private void refreshAll() {
+        modelButton.setText(engine.getModelName() + " ▾");
+        subtitle.setText("Local · Samples: " + engine.getTrainedSamples() + " · Knowledge: " + engine.getKnowledgeCount()
+                + " · Vocab: " + engine.getVocabSize() + " · Restrictions: " + engine.getRestrictionCount());
+        input.setHint("Message " + engine.getModelName() + "…");
+        renderRestrictionsBar();
+        renderMessages();
+        renderAttachPreview();
+    }
+
+    private void renderRestrictionsBar() {
+        restrictionsBar.removeAllViews();
+        List<String> rules = engine.getRestrictions();
+        if (rules.isEmpty()) {
+            TextView t = new TextView(this);
+            t.setText("No restrictions set · Untrain what you don't want");
+            t.setTextSize(11);
+            t.setTextColor(Color.parseColor("#5C756E"));
+            restrictionsBar.addView(t);
+            return;
+        }
+        TextView t = new TextView(this);
+        t.setText("Restrictions (" + rules.size() + "): tap to view/remove");
+        t.setTextSize(11);
+        t.setTextColor(Color.parseColor("#FFCC80"));
+        t.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            Intent i = new Intent(MainActivity.this, ModelActivity.class);
+            i.putExtra("modelId", engine.getModelId());
+            i.putExtra("modelName", engine.getModelName());
+            i.putExtra("tab", "restrictions");
+            startActivity(i);
+        }});
+        restrictionsBar.addView(t);
+    }
+
+    private void renderMessages() {
+        messageContainer.removeAllViews();
+        if (chat.messages.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("This is " + engine.getModelName() + ", your own local model.\nIt starts with only basic English and learns from you.\n\n• Teach: /train question => answer\n• Add fact: /remember fact\n• Add restriction: /restrict no <topic>\n• Or tap Train for the full trainer.");
+            empty.setTextColor(Color.parseColor("#8AA39B"));
+            empty.setTextSize(14);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(dp(20), dp(40), dp(20), dp(20));
+            messageContainer.addView(empty);
+            return;
+        }
+
+        for (int i = 0; i < chat.messages.size(); i++) {
+            final int idx = i;
+            final Store.Message m = chat.messages.get(i);
+            boolean isUser = "user".equals(m.role);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setGravity(isUser ? Gravity.RIGHT : Gravity.LEFT);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0, dp(4), 0, dp(4));
+            row.setLayoutParams(rlp);
+
+            LinearLayout bubble = new LinearLayout(this);
+            bubble.setOrientation(LinearLayout.VERTICAL);
+            bubble.setPadding(dp(12), dp(10), dp(12), dp(10));
+            bubble.setBackgroundResource(isUser ? R.drawable.bg_bubble_user : R.drawable.bg_bubble_ai);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.84);
+            bubble.setLayoutParams(blp);
+
+            TextView sender = new TextView(this);
+            sender.setText(isUser ? "You" : engine.getModelName());
+            sender.setTextSize(11);
+            sender.setTextColor(isUser ? Color.parseColor("#B5F5DF") : GREEN);
+            bubble.addView(sender);
+
+            if (m.attachmentPath != null && !m.attachmentPath.isEmpty()) {
+                File af = new File(m.attachmentPath);
+                if ("image".equals(m.attachmentType) && af.exists()) {
+                    ImageView iv = new ImageView(this);
+                    Bitmap bmp = decodeScaled(af.getAbsolutePath(), 720);
+                    if (bmp != null) iv.setImageBitmap(bmp);
+                    iv.setAdjustViewBounds(true);
+                    LinearLayout.LayoutParams ivlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200));
+                    ivlp.setMargins(0, dp(6), 0, dp(6));
+                    iv.setLayoutParams(ivlp);
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    iv.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openFile(new File(m.attachmentPath)); }});
+                    bubble.addView(iv);
+                } else {
+                    TextView att = Ui.button(this, ("video".equals(m.attachmentType) ? "▶ Video: " : "📎 File: ") + af.getName(), Color.parseColor("#24302E"), Color.WHITE);
+                    att.setTextSize(12);
+                    LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    alp.setMargins(0, dp(6), 0, dp(6));
+                    att.setLayoutParams(alp);
+                    att.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openFile(new File(m.attachmentPath)); }});
+                    bubble.addView(att);
+                }
+            }
+
+            TextView body = new TextView(this);
+            body.setText(m.text);
+            body.setTextSize(15);
+            body.setTextColor(Color.parseColor("#E8F2EE"));
+            body.setTextIsSelectable(true);
+            bubble.addView(body);
+
+            TextView time = new TextView(this);
+            time.setText(new SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date(m.time)));
+            time.setTextSize(10);
+            time.setTextColor(Color.parseColor("#A0BDB4"));
+            time.setGravity(Gravity.RIGHT);
+            time.setPadding(0, dp(4), 0, 0);
+            bubble.addView(time);
+
+            bubble.setOnLongClickListener(new View.OnLongClickListener() {
+                public boolean onLongClick(View v) {
+                    showMessageActions(idx);
+                    return true;
+                }
+            });
+
+            row.addView(bubble);
+            messageContainer.addView(row);
+        }
+
+        scrollView.post(new Runnable() { public void run() { scrollView.fullScroll(View.FOCUS_DOWN); } });
+    }
+
+    private Bitmap decodeScaled(String path, int maxDim) {
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, opts);
+            int scale = 1;
+            while (opts.outWidth / scale > maxDim || opts.outHeight / scale > maxDim) scale *= 2;
+            BitmapFactory.Options o2 = new BitmapFactory.Options();
+            o2.inSampleSize = Math.max(1, scale);
+            return BitmapFactory.decodeFile(path, o2);
+        } catch (Exception e) { return null; }
+    }
+
+    private void showMessageActions(final int idx) {
+        if (idx < 0 || idx >= chat.messages.size()) return;
+        final Store.Message m = chat.messages.get(idx);
+        final String[] opts = ("ai".equals(m.role) ? new String[]{"Teach correct answer for this reply", "Save as knowledge", "Delete message"}
+                : new String[]{"Save as knowledge", "Train as example", "Delete message"});
+        new AlertDialog.Builder(this).setTitle("Message").setItems(opts, new android.content.DialogInterface.OnClickListener() {
+            public void onClick(android.content.DialogInterface d, int which) {
+                if ("ai".equals(m.role)) {
+                    if (which == 0) promptTeachCorrection(idx);
+                    else if (which == 1) { engine.addKnowledge(m.text); refreshAll(); toast("Saved to knowledge"); }
+                    else { chat.messages.remove(idx); store.saveChat(chat); refreshAll(); }
+                } else {
+                    if (which == 0) { engine.addKnowledge(m.text); refreshAll(); toast("Saved to knowledge"); }
+                    else if (which == 1) promptTeachCorrection(idx);
+                    else { chat.messages.remove(idx); store.saveChat(chat); refreshAll(); }
+                }
+            }
+        }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void promptTeachCorrection(final int idx) {
+        final String prompt = findPromptFor(idx);
+        final EditText et = new EditText(this);
+        et.setText(chat.messages.get(idx).text);
+        et.setMinLines(3);
+        et.setGravity(Gravity.TOP);
+        new AlertDialog.Builder(this).setTitle("Teach correct answer")
+            .setMessage("Prompt: " + (prompt.isEmpty() ? "(general)" : prompt))
+            .setView(et)
+            .setPositiveButton("Train", new android.content.DialogInterface.OnClickListener() {
+                public void onClick(android.content.DialogInterface d, int w) {
+                    String ans = et.getText().toString().trim();
+                    if (!ans.isEmpty()) { engine.trainExample(prompt, ans); toast("Trained! Model updated on device."); refreshAll(); }
+                }
+            }).setNegativeButton("Cancel", null).show();
+    }
+
+    private String findPromptFor(int idx) {
+        for (int i = idx - 1; i >= 0; i--) {
+            if ("user".equals(chat.messages.get(i).role)) return chat.messages.get(i).text;
+        }
+        return "";
+    }
+
+    private void sendMessage() {
+        String text = input.getText().toString().trim();
+        if (text.isEmpty() && pendingAttachmentPath == null) return;
+        input.setText("");
+
+        // Handle training / restriction slash commands
+        if (text.startsWith("/")) {
+            String reply = handleCommand(text);
+            appendMsg("user", text, pendingAttachmentPath, pendingAttachmentType);
+            clearPending();
+            appendMsg("ai", reply, null, null);
+            return;
+        }
+
+        appendMsg("user", text.isEmpty() ? "(sent an attachment)" : text, pendingAttachmentPath, pendingAttachmentType);
+        clearPending();
+
+        String promptForModel = text;
+        if (text.isEmpty() && pendingAttachmentType != null) promptForModel = "attachment";
+        String reply = engine.generate(text.isEmpty() ? "attachment" : text);
+
+        // If attachment attached, learn its context softly? Only learn if user trains.
+        appendMsg("ai", reply, null, null);
+    }
+
+    private void clearPending() {
+        pendingAttachmentPath = null;
+        pendingAttachmentType = null;
+        renderAttachPreview();
+    }
+
+    private void appendMsg(String role, String text, String ap, String at) {
+        if (chat.title.equals("New chat") && "user".equals(role) && !text.startsWith("/")) {
+            chat.title = text.length() > 32 ? text.substring(0, 32) + "…" : text;
+        }
+        chat.messages.add(new Store.Message(role, text, ap, at, System.currentTimeMillis()));
+        chat.updated = System.currentTimeMillis();
+        store.saveChat(chat);
+        refreshAll();
+    }
+
+    private String handleCommand(String cmdLine) {
+        String lower = cmdLine.toLowerCase(Locale.US);
+        if (lower.startsWith("/train ")) {
+            String body = cmdLine.substring(7).trim();
+            String[] pair = body.split("=>");
+            if (pair.length >= 2) {
+                engine.trainExample(pair[0].trim(), pair[1].trim());
+                return "Trained new example. Samples: " + engine.getTrainedSamples();
+            }
+            // Q: ... A: ...
+            if (lower.startsWith("/train q:") && lower.contains(" a:")) {
+                int aIdx = lower.indexOf(" a:");
+                engine.trainExample(body.substring(2, aIdx).trim(), body.substring(aIdx + 3).trim());
+                return "Trained new example. Samples: " + engine.getTrainedSamples();
+            }
+            return "Usage: /train prompt => correct response";
+        } else if (lower.startsWith("/remember ") || lower.startsWith("/knowledge ")) {
+            String fact = cmdLine.substring(cmdLine.indexOf(" ") + 1).trim();
+            engine.addKnowledge(fact);
+            return "Added to knowledge: \"" + fact + "\"";
+        } else if (lower.startsWith("/restrict ")) {
+            String r = cmdLine.substring(10).trim();
+            engine.addRestriction(r);
+            return "Added restriction: \"" + r + "\" (total " + engine.getRestrictionCount() + ")";
+        } else if (lower.equals("/restrictions")) {
+            List<String> r = engine.getRestrictions();
+            if (r.isEmpty()) return "No restrictions. Add with /restrict <topic> or in AI Settings.";
+            StringBuilder sb = new StringBuilder("Restrictions:\n");
+            for (int i = 0; i < r.size(); i++) sb.append(i + 1).append(". ").append(r.get(i)).append("\n");
+            sb.append("\nRemove with /unrestrict <number>");
+            return sb.toString().trim();
+        } else if (lower.startsWith("/unrestrict ")) {
+            try {
+                int n = Integer.parseInt(cmdLine.substring(12).trim());
+                boolean ok = engine.removeRestriction(n - 1);
+                return ok ? "Removed restriction #" + n : "Invalid number";
+            } catch (Exception e) { return "Usage: /unrestrict <number>"; }
+        } else if (lower.equals("/knowledge")) {
+            List<String> k = engine.getKnowledge();
+            if (k.isEmpty()) return "Knowledge base is empty. Add with /remember <fact> or Train tab.";
+            StringBuilder sb = new StringBuilder("Knowledge (" + k.size() + "):\n");
+            int lim = Math.min(k.size(), 50);
+            for (int i = 0; i < lim; i++) sb.append(i + 1).append(". ").append(k.get(i)).append("\n");
+            sb.append("\nRemove with /forget <number>");
+            return sb.toString().trim();
+        } else if (lower.startsWith("/forget ")) {
+            try {
+                int n = Integer.parseInt(cmdLine.substring(8).trim());
+                return engine.removeKnowledge(n - 1) ? "Removed knowledge #" + n : "Invalid number";
+            } catch (Exception e) { return "Usage: /forget <number>"; }
+        } else if (lower.startsWith("/name ")) {
+            String newName = cmdLine.substring(6).trim();
+            if (newName.isEmpty()) return "Usage: /name NewModelName";
+            engine.setModelName(newName);
+            store.renameModel(engine.getModelId(), newName);
+            return "Renamed model to " + newName;
+        } else if (lower.equals("/help")) {
+            return "Commands:\n/train prompt => answer\n/remember fact\n/knowledge\n/forget #\n/restrict rule\n/restrictions\n/unrestrict #\n/name NewName\n\nOr use Train tab and AI Settings.";
+        }
+        return "Unknown command. Type /help for commands.";
+    }
+
+    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+    private void showModelSwitcher() {
+        final List<Store.ModelInfo> models = store.listModels();
+        final String[] items = new String[models.size() + 2];
+        for (int i = 0; i < models.size(); i++) items[i] = models.get(i).name;
+        items[models.size()] = "+ Create new model";
+        items[models.size() + 1] = "Rename current model";
+
+        new AlertDialog.Builder(this).setTitle("Your Models").setItems(items, new android.content.DialogInterface.OnClickListener() {
+            public void onClick(android.content.DialogInterface d, int which) {
+                if (which < models.size()) {
+                    String id = models.get(which).id;
+                    List<Store.Chat> chats = store.listChats(id);
+                    chat = chats.isEmpty() ? store.newChat(id) : store.loadChat(chats.get(0).id);
+                    engine = new LocalModelEngine(MainActivity.this, id);
+                    store.setActive(id, chat.id);
+                    refreshAll();
+                } else if (which == models.size()) {
+                    promptNewModel();
+                } else {
+                    promptRenameCurrent();
+                }
+            }
+        }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void promptNewModel() {
+        final EditText et = new EditText(this);
+        et.setHint("Model name (e.g. MyBot)");
+        new AlertDialog.Builder(this).setTitle("Create a new AI model").setView(et)
+            .setPositiveButton("Create", new android.content.DialogInterface.OnClickListener() {
+                public void onClick(android.content.DialogInterface d, int w) {
+                    String name = et.getText().toString().trim();
+                    if (name.isEmpty()) name = "Model" + System.currentTimeMillis() % 1000;
+                    Store.ModelInfo mi = store.ensureModel(name);
+                    LocalModelEngine e = new LocalModelEngine(MainActivity.this, mi.id);
+                    e.setModelName(name);
+                    engine = e;
+                    chat = store.newChat(mi.id);
+                    store.setActive(mi.id, chat.id);
+                    refreshAll();
+                    toast("Created model: " + name + " (starts blank)");
+                }
+            }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void promptRenameCurrent() {
+        final EditText et = new EditText(this);
+        et.setText(engine.getModelName());
+        et.setSelection(et.getText().length());
+        new AlertDialog.Builder(this).setTitle("Rename model").setView(et)
+            .setPositiveButton("Save", new android.content.DialogInterface.OnClickListener() {
+                public void onClick(android.content.DialogInterface d, int w) {
+                    String n = et.getText().toString().trim();
+                    if (!n.isEmpty()) { engine.setModelName(n); store.renameModel(engine.getModelId(), n); refreshAll(); }
+                }
+            }).setNegativeButton("Cancel", null).show();
+    }
+
+    private static final int REQ_CREATE_ATTACH = 106;
+
+    private void showAttachMenu() {
+        String[] opts = new String[]{"Create new file / photo / video…", "Photo from gallery", "Video from gallery", "Take photo with camera", "Record video with camera", "Attach file"};
+        new AlertDialog.Builder(this).setTitle("Attach").setItems(opts, new android.content.DialogInterface.OnClickListener() {
+            public void onClick(android.content.DialogInterface d, int which) {
+                if (which == 0) {
+                    Intent i = new Intent(MainActivity.this, com.mylocal.create.CreatorActivity.class);
+                    i.putExtra(com.mylocal.create.CreatorActivity.EXTRA_ATTACH_MODE, true);
+                    i.putExtra("modelId", engine.getModelId());
+                    try { startActivityForResult(i, REQ_CREATE_ATTACH); } catch (Exception e) { toast("Cannot open Create Studio"); }
+                }
+                else if (which == 1) pickMedia(REQ_PICK_IMAGE, "image/*");
+                else if (which == 2) pickMedia(REQ_PICK_VIDEO, "video/*");
+                else if (which == 3) launchCameraPhoto();
+                else if (which == 4) launchCameraVideo();
+                else pickMedia(REQ_PICK_FILE, "*/*");
+            }
+        }).setNegativeButton("Cancel", null).show();
+    }
+
+    private void pickMedia(int code, String type) {
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType(type);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        try { startActivityForResult(Intent.createChooser(i, "Select"), code); }
+        catch (ActivityNotFoundException e) { toast("No app found"); }
+    }
+
+    private void launchCameraPhoto() {
+        try {
+            File dir = new File(getCacheDir(), "camera");
+            if (!dir.exists()) dir.mkdirs();
+            pendingCameraFile = new File(dir, "cam_" + System.currentTimeMillis() + ".jpg");
+            pendingCameraUri = SimpleFileProvider.uriForFile(this, pendingCameraFile);
+            Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            i.putExtra(MediaStore.EXTRA_OUTPUT, pendingCameraUri);
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            i.setClipData(android.content.ClipData.newRawUri("output", pendingCameraUri));
+            startActivityForResult(i, REQ_CAMERA_PHOTO);
+        } catch (Exception e) { toast("Camera not available: " + e.getMessage()); }
+    }
+
+    private void launchCameraVideo() {
+        try {
+            File dir = new File(getCacheDir(), "camera");
+            if (!dir.exists()) dir.mkdirs();
+            pendingCameraFile = new File(dir, "vid_" + System.currentTimeMillis() + ".mp4");
+            pendingCameraUri = SimpleFileProvider.uriForFile(this, pendingCameraFile);
+            Intent i = new Intent(MediaStore.ACTION_VIDEO_CAPTURE);
+            i.putExtra(MediaStore.EXTRA_OUTPUT, pendingCameraUri);
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            i.setClipData(android.content.ClipData.newRawUri("output", pendingCameraUri));
+            startActivityForResult(i, REQ_CAMERA_VIDEO);
+        } catch (Exception e) { toast("Camera not available: " + e.getMessage()); }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK) return;
+
+        if (requestCode == REQ_CREATE_ATTACH) {
+            if (data != null && data.getStringExtra("attachPath") != null) {
+                setAttachment(data.getStringExtra("attachPath"), data.getStringExtra("attachType"));
+            }
+            return;
+        }
+
+        if (requestCode == REQ_CAMERA_PHOTO) {
+            if (pendingCameraFile != null && pendingCameraFile.exists()) {
+                setAttachment(pendingCameraFile.getAbsolutePath(), "image");
+            } else toast("Photo not captured");
+            return;
+        } else if (requestCode == REQ_CAMERA_VIDEO) {
+            if (pendingCameraFile != null && pendingCameraFile.exists()) {
+                setAttachment(pendingCameraFile.getAbsolutePath(), "video");
+            } else if (data != null && data.getData() != null) {
+                String p = copyUriToInternal(data.getData());
+                if (p != null) setAttachment(p, "video");
+            } else toast("Video not captured");
+            return;
+        }
+
+        if (data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        String path = copyUriToInternal(uri);
+        if (path == null) { toast("Could not import file"); return; }
+        String type = "file";
+        if (requestCode == REQ_PICK_IMAGE) type = "image";
+        else if (requestCode == REQ_PICK_VIDEO) type = "video";
+        else {
+            String mime = getContentResolver().getType(uri);
+            if (mime != null) {
+                if (mime.startsWith("image/")) type = "image";
+                else if (mime.startsWith("video/")) type = "video";
+            }
+        }
+        setAttachment(path, type);
+    }
+
+    private String copyUriToInternal(Uri uri) {
+        try {
+            File dir = new File(getFilesDir(), "attachments");
+            if (!dir.exists()) dir.mkdirs();
+            String name = "att_" + System.currentTimeMillis();
+            String ext = ".bin";
+            try {
+                Cursor c = getContentResolver().query(uri, null, null, null, null);
+                if (c != null) {
+                    int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (idx >= 0 && c.moveToFirst()) {
+                        String dn = c.getString(idx);
+                        if (dn != null && dn.contains(".")) ext = dn.substring(dn.lastIndexOf("."));
+                    }
+                    c.close();
+                }
+            } catch (Exception ignored) {}
+            if (name.length() < 5) name = "file";
+            File out = new File(dir, name + ext);
+            InputStream is = getContentResolver().openInputStream(uri);
+            if (is == null) return null;
+            FileOutputStream fos = new FileOutputStream(out);
+            byte[] buf = new byte[8192]; int n;
+            while ((n = is.read(buf)) != -1) fos.write(buf, 0, n);
+            fos.close(); is.close();
+            return out.getAbsolutePath();
+        } catch (Exception e) { return null; }
+    }
+
+    private void setAttachment(String path, String type) {
+        pendingAttachmentPath = path;
+        pendingAttachmentType = type;
+        renderAttachPreview();
+    }
+
+    private void renderAttachPreview() {
+        attachPreview.removeAllViews();
+        if (pendingAttachmentPath == null) return;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(dp(10), dp(8), dp(10), dp(8));
+        box.setBackgroundResource(R.drawable.bg_chip);
+
+        TextView info = new TextView(this);
+        info.setText("📎 " + pendingAttachmentType + ": " + new File(pendingAttachmentPath).getName());
+        info.setTextColor(Color.WHITE);
+        info.setTextSize(12);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        info.setLayoutParams(ilp);
+        box.addView(info);
+
+        TextView rm = Ui.button(this, "✕", Color.parseColor("#3A2222"), Color.WHITE);
+        rm.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { clearPending(); }});
+        box.addView(rm);
+        attachPreview.addView(box);
+    }
+
+    private void openFile(File f) {
+        try {
+            Uri u = SimpleFileProvider.uriForFile(this, f);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            String mime = "*/*";
+            String n = f.getName().toLowerCase();
+            if (n.endsWith(".jpg") || n.endsWith(".jpeg")) mime = "image/jpeg";
+            else if (n.endsWith(".png")) mime = "image/png";
+            else if (n.endsWith(".mp4") || n.endsWith(".3gp")) mime = "video/mp4";
+            else if (n.endsWith(".txt")) mime = "text/plain";
+            i.setDataAndType(u, mime);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            i.setClipData(android.content.ClipData.newRawUri("file", u));
+            startActivity(i);
+        } catch (Exception e) {
+            toast("Cannot open file: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (store == null) return;
+        String activeModelId = store.getActiveModelId();
+        String activeChatId = store.getActiveChatId();
+        if (engine == null || !engine.getModelId().equals(activeModelId)) {
+            engine = new LocalModelEngine(this, activeModelId);
+        } else {
+            engine.load();
+        }
+        if (activeChatId != null && !activeChatId.isEmpty() && (chat == null || !chat.id.equals(activeChatId))) {
+            Store.Chat loaded = store.loadChat(activeChatId);
+            if (loaded != null) chat = loaded;
+        } else if (chat != null) {
+            Store.Chat reloaded = store.loadChat(chat.id);
+            if (reloaded != null) chat = reloaded;
+        }
+        refreshAll();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (store != null && chat != null) store.saveChat(chat);
+        if (engine != null) engine.save();
+    }
+}

@@ -1,0 +1,10 @@
+build/
+keystore/
+*.idsig
+*.jks
+*.keystore
+libs/android.jar
+MyLocal.apk
+.gradle/
+.idea/
+local.properties
